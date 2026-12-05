@@ -3,8 +3,8 @@
 Run agy's native Orchestrator with planner and executor models served by
 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
 
-The launcher starts your installed `agy.exe`, applies a version-specific hook in
-memory, and relays its Gemini API requests to CPA. Both roles can use the same
+The launcher resolves and validates native hook sites in your installed `agy.exe`,
+applies them in memory, and relays its Gemini API requests to CPA. Both roles can use the same
 model or different models. The executable on disk is not modified.
 
 This is an unofficial integration. It does not bundle agy, sign into an agy
@@ -14,18 +14,20 @@ account, or convert an agy account's OAuth credentials into an API.
 
 - Windows x64.
 - Python 3.11 (tested).
-- The inspected agy CLI **1.5.24** Windows x64 executable. Other builds are refused.
+- A compatible agy CLI Windows x64 executable. Tested with **1.5.24 and 1.5.25**.
 - A running CPA server exposing Gemini-compatible API routes.
 - Models that support the tool calls and instructions required by agy.
 
-Supported agy SHA-256:
+The launcher reads agy's Go function table and checks the required native
+instructions and configuration fields before starting it. Compatible updates can
+move functions and the subagent context field without needing new fixed offsets
+or a hash allowlist. The suspended process is checked again before applying any
+patches. Missing symbols, ambiguous matches or changed code shapes are refused.
 
-```text
-1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826
-```
-
-The hook uses build-specific offsets. A different build must be inspected before
-it can be supported; changing the hash check alone is insufficient.
+This handles compatible updates; a future release that changes the native ABI,
+model IDs or planner/executor protocol may still need a launcher update. Automatic
+updates are disabled for the process started by this launcher; a separate native
+agy process can still update the installed binary.
 
 ## Install
 
@@ -134,6 +136,16 @@ a plan to hand off to the executor; the executor can call `enter_plan_mode` with
 a reason to return to planning. A review or explanation may finish in the planner.
 No extra `--mode plan` flag is needed to enable this handoff.
 
+Native subagents can also use this planner/executor handoff. With the default
+`Model: "inherit"`, each new subagent starts in the planner and uses the same
+`--planner` / `--executor` pair, including when its parent is currently executing.
+Its phase changes are independent of the parent and sibling subagents. The model
+still decides when to plan, execute or delegate; the hook does not force a plan
+for every response. No additional launcher flag or profile is needed.
+
+Restart the launcher to load an updated hook. Existing running processes keep
+their previous hook; `-c` continues your current conversation after restarting.
+
 The launcher adds existing skill directories to
 `~/.gemini/config/skills.json`, preserving current entries. It checks:
 
@@ -186,19 +198,22 @@ set "CPA_BINARY=C:\path\to\cli-proxy-api.exe"
 ```
 
 Coverage includes shared-profile resume, permission forwarding, skill discovery,
-planner/executor handoffs, OpenAI tool-call conversion and `xhigh` propagation,
-keyless requests, hash/override guards, and Esc/Ctrl+C cancellation.
+planner/executor handoffs in the main agent and native subagents (including
+independent siblings and delegation from executor mode), OpenAI tool-call
+conversion and `xhigh` propagation,
+keyless requests, binary compatibility/override guards, and Esc/Ctrl+C cancellation.
 
 ## Troubleshooting
 
-- **Unsupported binary:** use the exact supported build; do not bypass the hash guard.
+- **Unsupported binary:** the error identifies the symbol or code shape that changed.
+  Use a tested build until the resolver is updated; do not remove the checks.
 - **401/403:** check CPA's endpoint authentication and its upstream configuration.
 - **404:** check the API root, Gemini-compatible routes and exact CPA model IDs.
 - **Tool/handoff failures:** verify the model supports tool calls and follows agy's
   planning instructions. Selecting an ID does not guarantee those capabilities.
 - **Routing messages interrupt the TUI:** omit `--debug`.
-- **agy updated:** restart with the supported executable. An uninspected update is
-  not supported even if its version label looks similar.
+- **agy updated:** restart the launcher so it inspects the installed executable.
+  Compatible code shapes are resolved automatically; incompatible ones report an error.
 
 ## Publishing
 

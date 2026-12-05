@@ -2,7 +2,6 @@
 import argparse
 import ctypes
 from ctypes import wintypes
-import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,8 +17,7 @@ import urllib.parse
 
 import frida
 
-
-SUPPORTED_SHA256 = '1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826'
+from compatibility import inspect_binary
 
 
 def register_skills(home, folders):
@@ -65,8 +63,10 @@ def main():
             parser.error('Model IDs must be nonempty and contain no whitespace')
     key = os.environ.get('CPA_API_KEY', '')
     exe = args.agy.resolve(strict=True)
-    if hashlib.sha256(exe.read_bytes()).hexdigest() != SUPPORTED_SHA256:
-        parser.error('Unsupported agy binary. This hook supports the inspected Windows x64 1.5.24 build only.')
+    try:
+        layout = inspect_binary(exe)
+    except ValueError as error:
+        parser.error(str(error))
 
     original_home = Path.home()
     skill_roots = [original_home / rel for rel in (
@@ -199,7 +199,8 @@ def main():
             raise ctypes.WinError(ctypes.get_last_error())
         session = device.attach(pid)
         session.on('detached', lambda *_: done.set())
-        script = session.create_script(Path(__file__).with_name('hook.js').read_text(encoding='utf-8'))
+        script = session.create_script('const layout = ' + json.dumps(layout) + ';\n' +
+                                       Path(__file__).with_name('hook.js').read_text(encoding='utf-8'))
         script.on('message', message)
         script.load()
         if not ready.wait(5) or errors:

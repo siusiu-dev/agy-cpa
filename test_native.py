@@ -24,7 +24,7 @@ class TestDirectory(tempfile.TemporaryDirectory):
         return super().cleanup()
 
 
-BINARY = Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe'
+BINARY = Path(os.environ.get('AGY_TEST_BINARY', Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe'))
 
 
 def fixture_env(home, **overrides):
@@ -129,7 +129,7 @@ class NativeOrchestratorTest(unittest.TestCase):
 
     def test_skills_expand_from_another_working_directory(self):
         launcher = Path(__file__).with_name('agy_cpa.py').resolve()
-        binary = Path(os.environ['LOCALAPPDATA']) / 'agy/bin/agy.exe'
+        binary = BINARY
         calls = []
 
         class Fixture(BaseHTTPRequestHandler):
@@ -221,7 +221,7 @@ class NativeOrchestratorTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, diagnostic)
                 self.assertIn('CPA_NO_KEY_OK', result.stdout)
                 self.assertFalse((Path(tmp) / '.gemini/antigravity-cli/updater').exists(),
-                                 'The pinned agy binary must not start its auto-updater')
+                                 'The launcher must disable agy auto-updates')
                 self.assertNotIn(' -> planner:', result.stderr)
                 self.assertEqual(received, [(None, None)], 'Relay sent authentication to a keyless CPA')
         finally:
