@@ -79,6 +79,73 @@ Press **Esc** to cancel a running response. **Ctrl+C** follows agy's native
 behavior: it can interrupt a task, and pressing it twice at the prompt exits.
 When agy disconnects a cancelled request, the relay closes its upstream connection.
 
+### Returning from Codex to an official agy account
+
+CPA encodes Codex Responses `encrypted_content` (and certain translated Gemini/commentary
+states) in Gemini bytes carriers such as `cpa-codex-gemini-carrier-v1:`. agy saves
+these bytes across `steps.metadata`, `steps.step_payload`, `gen_metadata.data`, and
+`trajectory_metadata_blob.data` in its shared SQLite history. When that history is
+replayed directly to Google, a foreign CPA carrier is not a valid Gemini thought
+signature and produces `400 Corrupted thought signature`.
+
+`agy_cpa.py` automatically strips foreign CPA carrier signatures from any conversation
+databases touched during the session as soon as `agy.exe` exits (including console close
+events), so switching back to native `agy` works immediately without running a separate
+command.
+
+For existing offline history created before this update (or interrupted sessions),
+`repair_signatures.py` removes only recognized CPA carriers (`cpa-codex-gemini-carrier-v1:`,
+`cpa-gemini-carrier-v1:`, `cpa-gemini-responses-carrier-v1:`, `cpa:commentary:v1`) from
+saved signature fields while preserving conversation IDs, text, reasoning summaries, tool
+calls, tool results, and all native Gemini signature bytes. The CPA relay continues to
+preserve carriers during live Codex replay.
+
+Start with a read-only inspection (Python standard library only):
+
+```cmd
+python -B repair_signatures.py --conversation CONVERSATION_ID
+```
+
+Create a consistent, repaired copy outside the live conversations directory:
+
+```cmd
+python -B repair_signatures.py --conversation CONVERSATION_ID --output "recovery\session.repaired.db"
+```
+
+The source is opened read-only. The tool refuses an existing output file,
+checks SQLite integrity, and compares every table against the exact expected
+transformation before declaring the copy successful. Literal carrier markers
+inside ordinary text or passthrough columns remain unchanged. Unknown formats or
+carriers in unsupported BLOB columns stop the operation before creating any backup.
+
+To repair a conversation in place, close any `agy.exe` session using that conversation,
+then run:
+
+```cmd
+python -B repair_signatures.py --conversation CONVERSATION_ID --apply
+```
+
+Or scan and repair all offline conversations across the profile at once:
+
+```cmd
+python -B repair_signatures.py --all --apply
+```
+
+Add `--no-backup` with `--apply` to skip writing timestamped backup files. When backups
+are enabled for conversations under `~/.gemini/antigravity-cli/conversations/`, they are
+placed in `~/.gemini/antigravity-cli/backups/conversations/CONVERSATION_ID.TIMESTAMP.bak.db`
+so `agy` never indexes backup files into `conversation_summaries.db`. In-use detection
+checks Windows file handles on the target database (and `agy.exe` command lines) so
+unrelated active `agy` sessions do not block repairing an offline conversation.
+`--database "path\session.db"` can replace `--conversation` for an explicit database path.
+
+To restore from a backup, keep any `agy.exe` using that conversation closed, move the
+repaired original and any `-wal`/`-shm` sidecars aside, and copy the reported backup back
+to the original database filename. Removing a carrier discards Codex's encrypted
+reasoning state for those history turns; visible text, tool history, and native Gemini
+signatures remain, and `agy` replays cleaned historical tool turns with
+`skip_thought_signature_validator`.
+
 ### API endpoints and optional authentication
 
 For another CPA instance:

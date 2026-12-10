@@ -18,6 +18,61 @@ import urllib.parse
 import frida
 
 from compatibility import inspect_binary
+from repair_signatures import RepairError, repair_profile
+
+
+def snapshot_db_state(profile_dir):
+    """Capture mtime/size state for conversation SQLite files and their WAL sidecars."""
+    state = {}
+    for sub in ('conversations', 'implicit'):
+        directory = profile_dir / sub
+        if not directory.is_dir():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.endswith('.db') or entry.name.endswith('.bak.db') or not entry.is_file():
+                    continue
+                stat = entry.stat()
+                wal = Path(entry.path + '-wal')
+                try:
+                    wal_stat = wal.stat()
+                    wal_info = (wal_stat.st_mtime_ns, wal_stat.st_size)
+                except FileNotFoundError:
+                    wal_info = (0, 0)
+                state[Path(entry.path)] = (stat.st_mtime_ns, stat.st_size, *wal_info)
+    return state
+
+
+def selected_conversations(profile_dir, agy_args, cwd):
+    """Identify explicitly targeted or workspace-resumed conversation databases."""
+    targets = set()
+    conv_dir = profile_dir / 'conversations'
+    for index, arg in enumerate(agy_args):
+        conv_id = None
+        if arg.startswith('--conversation='):
+            conv_id = arg.split('=', 1)[1]
+        elif arg == '--conversation' and index + 1 < len(agy_args):
+            conv_id = agy_args[index + 1]
+        if conv_id:
+            conv_id = conv_id.strip()
+            if conv_id.endswith('.db'):
+                conv_id = conv_id[:-3]
+            if conv_id and '/' not in conv_id and '\\' not in conv_id:
+                targets.add(conv_dir / f'{conv_id}.db')
+    pointers = profile_dir / 'cache/last_conversations.json'
+    if pointers.is_file():
+        try:
+            mapping = json.loads(pointers.read_text(encoding='utf-8'))
+            cwd_str = str(cwd)
+            conv_id = mapping.get(cwd_str)
+            if not conv_id:
+                norm_cwd = os.path.normcase(cwd_str)
+                conv_id = next((v for k, v in mapping.items() if os.path.normcase(k) == norm_cwd), None)
+            if isinstance(conv_id, str) and conv_id and '/' not in conv_id and '\\' not in conv_id:
+                targets.add(conv_dir / f'{conv_id}.db')
+        except (OSError, ValueError, TypeError):
+            pass
+    return targets
 
 
 def register_skills(home, folders):
@@ -31,6 +86,334 @@ def register_skills(home, folders):
         entries.extend(additions)
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+RETRYABLE_CPA_400_PATTERNS = (
+    b'requires responses for tool calls',
+    b'only supports chat completions',
+)
+RETRYABLE_CONTEXT_LIMIT_PATTERNS = (
+    b'reduce the number of tokens',
+    b'fit within the limit',
+    b'context_length_exceeded',
+    b'maximum_context_length',
+    b'context_window_exceeded',
+    b'exceeds the maximum context',
+    b'token limit exceeded',
+)
+LARGE_PAYLOAD_HIGH_BYTES = 2_500_000
+LARGE_PAYLOAD_EXTREME_BYTES = 3_400_000
+RETRY_FALLBACK_MAX_OUTPUT_TOKENS = 4096
+RELAY_MAX_ATTEMPTS = 8
+MAX_CHAT_RETRIES = 3
+MAX_CONTEXT_RETRIES = 4
+
+
+def is_retryable_cpa_error(status, body):
+    """Return True when CPA forwarded a transient pooled-account capability 400."""
+    if status != 400 or not body:
+        return False
+    lowered = body.lower()
+    return any(pattern in lowered for pattern in RETRYABLE_CPA_400_PATTERNS)
+
+
+def is_retryable_context_limit_error(status, body):
+    """Return True when CPA/upstream rejected a request for exceeding token limits."""
+    if status != 400 or not body:
+        return False
+    lowered = body.lower()
+    return any(pattern in lowered for pattern in RETRYABLE_CONTEXT_LIMIT_PATTERNS)
+
+
+def _json_dumps_compact(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+
+def apply_proactive_output_cap(body_bytes):
+    """Cap generationConfig.maxOutputTokens on huge payloads so output headroom stays safe."""
+    size = len(body_bytes)
+    if size < LARGE_PAYLOAD_HIGH_BYTES:
+        return body_bytes
+    try:
+        payload = json.loads(body_bytes)
+    except (UnicodeDecodeError, ValueError):
+        return body_bytes
+    if not isinstance(payload, dict):
+        return body_bytes
+    gen_cfg = payload.get('generationConfig')
+    if not isinstance(gen_cfg, dict):
+        return body_bytes
+    cur_max = gen_cfg.get('maxOutputTokens')
+    cap = 8192 if size >= LARGE_PAYLOAD_EXTREME_BYTES else 16384
+    if isinstance(cur_max, int) and cur_max > cap:
+        gen_cfg['maxOutputTokens'] = cap
+        return _json_dumps_compact(payload)
+    return body_bytes
+
+
+def _is_function_response_turn(turn):
+    if not isinstance(turn, dict):
+        return False
+    parts = turn.get('parts')
+    if not isinstance(parts, list):
+        return False
+    return any(isinstance(part, dict) and 'functionResponse' in part for part in parts)
+
+
+def _truncate_middle_str(text, keep_ratio=0.65, min_len=8000):
+    if len(text) <= min_len:
+        return text
+    marker = '\n...[truncated middle to fit model context limit]...\n'
+    keep = max(min_len // 2, int(len(text) * keep_ratio))
+    head = max(1024, int(keep * 0.30))
+    tail = max(1024, keep - head)
+    if head + tail + len(marker) >= len(text):
+        return text
+    return text[:head] + marker + text[-tail:]
+
+
+def _truncate_large_strings(obj, keep_ratio=0.65, min_len=8000):
+    if isinstance(obj, str):
+        shortened = _truncate_middle_str(obj, keep_ratio=keep_ratio, min_len=min_len)
+        return shortened, shortened != obj
+    if isinstance(obj, list):
+        changed = False
+        out = []
+        for item in obj:
+            new_item, item_changed = _truncate_large_strings(item, keep_ratio=keep_ratio, min_len=min_len)
+            out.append(new_item)
+            changed = changed or item_changed
+        return out, changed
+    if isinstance(obj, dict):
+        changed = False
+        out = {}
+        for k, v in obj.items():
+            if k in ('thoughtSignature', 'data', 'mimeType'):
+                out[k] = v
+                continue
+            new_v, v_changed = _truncate_large_strings(v, keep_ratio=keep_ratio, min_len=min_len)
+            out[k] = new_v
+            changed = changed or v_changed
+        return out, changed
+    return obj, False
+
+
+def shrink_gemini_request_body(body_bytes):
+    """Reduce maxOutputTokens first, then trim oldest turns/oversized strings to fit limit."""
+    try:
+        payload = json.loads(body_bytes)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    gen_cfg = payload.get('generationConfig')
+    cur_max = gen_cfg.get('maxOutputTokens') if isinstance(gen_cfg, dict) else None
+    if not isinstance(gen_cfg, dict) or not isinstance(cur_max, int) or cur_max > RETRY_FALLBACK_MAX_OUTPUT_TOKENS:
+        if not isinstance(gen_cfg, dict):
+            gen_cfg = {}
+            payload['generationConfig'] = gen_cfg
+        gen_cfg['maxOutputTokens'] = RETRY_FALLBACK_MAX_OUTPUT_TOKENS
+        return _json_dumps_compact(payload)
+
+    contents = payload.get('contents')
+    if isinstance(contents, list) and len(contents) > 2:
+        orig_contents_bytes = len(_json_dumps_compact(contents))
+        first_small = (
+            isinstance(contents[0], dict)
+            and contents[0].get('role') == 'user'
+            and not _is_function_response_turn(contents[0])
+            and len(_json_dumps_compact(contents[0])) <= 24000
+        )
+        start = 1 if first_small else 0
+        min_keep_idx = len(contents) - 1
+        drop_n = max(1, (len(contents) - start - 1) // 3)
+        cut = min(len(contents) - 2, start + drop_n)
+        while cut < min_keep_idx and (
+            not isinstance(contents[cut], dict)
+            or contents[cut].get('role') != 'user'
+            or _is_function_response_turn(contents[cut])
+        ):
+            cut += 1
+        if cut > start and cut < len(contents):
+            trimmed = (contents[:1] if start == 1 else []) + contents[cut:]
+            if len(trimmed) < len(contents):
+                new_contents_bytes = len(_json_dumps_compact(trimmed))
+                if new_contents_bytes <= int(orig_contents_bytes * 0.85):
+                    payload['contents'] = trimmed
+                    return _json_dumps_compact(payload)
+
+    for min_len in (8000, 2000):
+        if 'contents' in payload:
+            new_contents, changed = _truncate_large_strings(payload['contents'], keep_ratio=0.65, min_len=min_len)
+            if changed:
+                payload['contents'] = new_contents
+                candidate = _json_dumps_compact(payload)
+                if len(candidate) < len(body_bytes):
+                    return candidate
+
+    if 'systemInstruction' in payload:
+        new_sys, changed = _truncate_large_strings(payload['systemInstruction'], keep_ratio=0.65, min_len=12000)
+        if changed:
+            payload['systemInstruction'] = new_sys
+            candidate = _json_dumps_compact(payload)
+            if len(candidate) < len(body_bytes):
+                return candidate
+
+    return None
+
+
+def make_relay_handler(upstream, key, token, planner, executor, effort=None, debug=False):
+    """Build the local HTTP relay handler class forwarding agy requests to CPA."""
+    upstream_base = upstream.rstrip('/')
+
+    class Relay(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            if self.headers.get('x-goog-api-key') != token:
+                self.send_error(403)
+                return
+            route = urllib.parse.urlsplit(self.path)
+            match = re.fullmatch(
+                r'/(?:v1beta|v1)/models/([^:]+):(streamGenerateContent|generateContent|countTokens)',
+                route.path,
+            )
+            if not match:
+                self.send_error(404)
+                return
+            alias, method = match.groups()
+            role = 'executor' if any(x in alias.lower() for x in ('worker', 'hydrogen')) else 'planner'
+            model = executor if role == 'executor' else planner
+            if effort:
+                model = re.sub(r'\([^()]*\)$', '', model) + f'({effort})'
+            raw_body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            current_body = apply_proactive_output_cap(raw_body)
+            target = upstream_base + '/v1beta/models/' + urllib.parse.quote(model, safe='') + ':' + method
+            query = [(k, v) for k, v in urllib.parse.parse_qsl(route.query) if k != 'key']
+            if query:
+                target += '?' + urllib.parse.urlencode(query)
+            headers = {'Content-Type': self.headers.get('Content-Type', 'application/json')}
+            if key:
+                headers.update({'x-goog-api-key': key, 'Authorization': 'Bearer ' + key})
+            if debug:
+                print(f'[agy-cpa] {alias} -> {role}: {model}', file=sys.stderr, flush=True)
+            endpoint = urllib.parse.urlsplit(target)
+            connection_type = http.client.HTTPSConnection if endpoint.scheme == 'https' else http.client.HTTPConnection
+            finished, cancelled = threading.Event(), threading.Event()
+            conn_lock = threading.Lock()
+            connection = None
+            upstream_socket = None
+
+            def cancel_on_disconnect():
+                while not finished.wait(0.05):
+                    try:
+                        if not cancelled.is_set():
+                            if not select.select([self.connection], [], [], 0)[0]:
+                                continue
+                            if self.connection.recv(1, socket.MSG_PEEK):
+                                continue
+                            cancelled.set()
+                        with conn_lock:
+                            transport = upstream_socket or (connection.sock if connection is not None else None)
+                        if transport is not None:
+                            transport.shutdown(socket.SHUT_RDWR)
+                            return
+                    except OSError:
+                        cancelled.set()
+
+            threading.Thread(target=cancel_on_disconnect, daemon=True).start()
+            try:
+                path = urllib.parse.urlunsplit(('', '', endpoint.path, endpoint.query, ''))
+                chat_retries = 0
+                context_retries = 0
+                for _attempt in range(RELAY_MAX_ATTEMPTS):
+                    conn = connection_type(endpoint.hostname, endpoint.port, timeout=300)
+                    with conn_lock:
+                        connection = conn
+                        upstream_socket = None
+                    conn.request('POST', path, body=current_body, headers=headers)
+                    with conn_lock:
+                        upstream_socket = conn.sock
+                    if cancelled.is_set():
+                        return
+                    response = conn.getresponse()
+                    if response.status == 400:
+                        error_body = response.read()
+                        if not cancelled.is_set():
+                            if chat_retries < MAX_CHAT_RETRIES and is_retryable_cpa_error(response.status, error_body):
+                                chat_retries += 1
+                                if debug:
+                                    print(
+                                        f'[agy-cpa] retrying upstream Chat-Completions-only 400 '
+                                        f'({chat_retries}/{MAX_CHAT_RETRIES})',
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                with conn_lock:
+                                    connection = None
+                                    upstream_socket = None
+                                conn.close()
+                                if cancelled.wait(0.2):
+                                    return
+                                continue
+                            if context_retries < MAX_CONTEXT_RETRIES and is_retryable_context_limit_error(
+                                response.status, error_body
+                            ):
+                                shrunk = shrink_gemini_request_body(current_body)
+                                if shrunk is not None:
+                                    context_retries += 1
+                                    current_body = shrunk
+                                    if debug:
+                                        print(
+                                            f'[agy-cpa] retrying after context-limit 400 '
+                                            f'(pass {context_retries}/{MAX_CONTEXT_RETRIES}, bytes={len(current_body)})',
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                    with conn_lock:
+                                        connection = None
+                                        upstream_socket = None
+                                    conn.close()
+                                    if cancelled.wait(0.1):
+                                        return
+                                    continue
+                        self.send_response(response.status)
+                        self.send_header('Content-Type', response.headers.get('Content-Type', 'application/json'))
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                        if error_body:
+                            self.wfile.write(error_body)
+                        self.wfile.flush()
+                        break
+                    self.send_response(response.status)
+                    self.send_header('Content-Type', response.headers.get('Content-Type', 'application/json'))
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    while chunk := response.read1(65536):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    break
+            except (OSError, http.client.HTTPException):
+                if not cancelled.is_set():
+                    try:
+                        self.send_error(502, 'CPA API connection failed')
+                    except OSError:
+                        pass
+            finally:
+                finished.set()
+                with conn_lock:
+                    active_conn = connection
+                    connection = None
+                    upstream_socket = None
+                if active_conn is not None:
+                    active_conn.close()
+                self.close_connection = True
+
+    return Relay
 
 
 def main():
@@ -82,86 +465,13 @@ def main():
         skill_roots.append(folder.resolve())
 
     register_skills(original_home, skill_roots)
+    profile_dir = original_home / '.gemini/antigravity-cli'
+    launch_cwd = Path.cwd()
+    before_dbs = snapshot_db_state(profile_dir)
+    initial_targets = selected_conversations(profile_dir, agy_args, launch_cwd)
     token = secrets.token_urlsafe(32)
     upstream = args.base_url.rstrip('/')
-
-    class Relay(BaseHTTPRequestHandler):
-        protocol_version = 'HTTP/1.1'
-
-        def log_message(self, *_):
-            pass
-
-        def do_POST(self):
-            if self.headers.get('x-goog-api-key') != token:
-                self.send_error(403)
-                return
-            route = urllib.parse.urlsplit(self.path)
-            match = re.fullmatch(r'/(?:v1beta|v1)/models/([^:]+):(streamGenerateContent|generateContent|countTokens)', route.path)
-            if not match:
-                self.send_error(404)
-                return
-            alias, method = match.groups()
-            role = 'executor' if any(x in alias.lower() for x in ('worker', 'hydrogen')) else 'planner'
-            model = args.executor if role == 'executor' else args.planner
-            if args.effort:
-                model = re.sub(r'\([^()]*\)$', '', model) + f'({args.effort})'
-            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-            target = upstream + '/v1beta/models/' + urllib.parse.quote(model, safe='') + ':' + method
-            query = [(k, v) for k, v in urllib.parse.parse_qsl(route.query) if k != 'key']
-            if query:
-                target += '?' + urllib.parse.urlencode(query)
-            headers = {'Content-Type': self.headers.get('Content-Type', 'application/json')}
-            if key:
-                headers.update({'x-goog-api-key': key, 'Authorization': 'Bearer ' + key})
-            if args.debug:
-                print(f'[agy-cpa] {alias} -> {role}: {model}', file=sys.stderr, flush=True)
-            endpoint = urllib.parse.urlsplit(target)
-            connection_type = http.client.HTTPSConnection if endpoint.scheme == 'https' else http.client.HTTPConnection
-            connection = connection_type(endpoint.hostname, endpoint.port, timeout=300)
-            finished, cancelled = threading.Event(), threading.Event()
-            upstream_socket = None
-
-            def cancel_on_disconnect():
-                while not finished.wait(0.05):
-                    try:
-                        if not cancelled.is_set():
-                            if not select.select([self.connection], [], [], 0)[0]:
-                                continue
-                            if self.connection.recv(1, socket.MSG_PEEK):
-                                continue
-                            cancelled.set()
-                        transport = upstream_socket or connection.sock
-                        if transport is not None:
-                            transport.shutdown(socket.SHUT_RDWR)
-                            return
-                    except OSError:
-                        cancelled.set()
-
-            threading.Thread(target=cancel_on_disconnect, daemon=True).start()
-            try:
-                path = urllib.parse.urlunsplit(('', '', endpoint.path, endpoint.query, ''))
-                connection.request('POST', path, body=body, headers=headers)
-                upstream_socket = connection.sock
-                if cancelled.is_set():
-                    return
-                response = connection.getresponse()
-                self.send_response(response.status)
-                self.send_header('Content-Type', response.headers.get('Content-Type', 'application/json'))
-                self.send_header('Connection', 'close')
-                self.end_headers()
-                while chunk := response.read1(65536):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except (OSError, http.client.HTTPException):
-                if not cancelled.is_set():
-                    try:
-                        self.send_error(502, 'CPA API connection failed')
-                    except OSError:
-                        pass
-            finally:
-                finished.set()
-                connection.close()
-                self.close_connection = True
+    Relay = make_relay_handler(upstream, key, token, args.planner, args.executor, args.effort, args.debug)
 
     relay = ThreadingHTTPServer(('127.0.0.1', 0), Relay)
     relay.daemon_threads = True
@@ -181,9 +491,54 @@ def main():
     kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handler_routine = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    kernel.SetConsoleCtrlHandler.argtypes = (handler_routine, wintypes.BOOL)
+    kernel.SetConsoleCtrlHandler.restype = wintypes.BOOL
     done = threading.Event()
     ready = threading.Event()
     errors = []
+    cleanup_lock = threading.Lock()
+    cleaned = False
+    handler_registered = False
+
+    def cleanup_signatures():
+        nonlocal cleaned
+        with cleanup_lock:
+            if cleaned:
+                return
+            cleaned = True
+        try:
+            after_dbs = snapshot_db_state(profile_dir)
+            final_targets = selected_conversations(profile_dir, agy_args, launch_cwd)
+            touched = sorted(
+                {p for p, st in after_dbs.items() if before_dbs.get(p) != st}
+                | {p for p in (initial_targets | final_targets) if p.is_file()}
+            )
+            if not touched:
+                return
+            summary = repair_profile(profile_dir, candidates=touched, apply=True, backup=False)
+            if args.debug and summary['changed_rows'] > 0:
+                print(
+                    f"[agy-cpa] cleaned CPA thought signatures "
+                    f"({summary['changed_rows']} rows across {len(summary['repaired_databases'])} db)",
+                    file=sys.stderr,
+                )
+        except (OSError, RepairError, Exception) as cleanup_error:
+            print(f'[agy-cpa] warning: signature cleanup skipped: {cleanup_error}', file=sys.stderr)
+
+    @handler_routine
+    def on_console_event(event):
+        if event not in (2, 5, 6):
+            return False
+        if pid is not None and (not handle or kernel.WaitForSingleObject(handle, 0) == 258):
+            try:
+                device.kill(pid)
+            except frida.ProcessNotFoundError:
+                pass
+            if handle:
+                kernel.WaitForSingleObject(handle, 3000)
+        cleanup_signatures()
+        return False
 
     def message(msg, _data):
         if msg['type'] == 'send' and msg['payload'].get('ready'):
@@ -192,6 +547,7 @@ def main():
             errors.append(msg.get('stack', msg.get('description')))
 
     try:
+        handler_registered = bool(kernel.SetConsoleCtrlHandler(on_console_event, True))
         pid = device.spawn([str(exe), '--settings', '{"modelProvider":"gemini"}', '--model', 'gemini-pro-orchestrator', *agy_args],
                            envp=env, stdio='inherit')
         handle = kernel.OpenProcess(0x100000 | 0x1000, False, pid)
@@ -218,6 +574,8 @@ def main():
             raise ctypes.WinError(ctypes.get_last_error())
         return code.value
     finally:
+        if handler_registered:
+            kernel.SetConsoleCtrlHandler(on_console_event, False)
         if pid is not None and (not handle or kernel.WaitForSingleObject(handle, 0) == 258):
             try:
                 device.kill(pid)
@@ -232,8 +590,10 @@ def main():
                 pass
         if handle:
             kernel.CloseHandle(handle)
+            handle = None
         relay.shutdown()
         relay.server_close()
+        cleanup_signatures()
 
 
 if __name__ == '__main__':

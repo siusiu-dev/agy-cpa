@@ -123,16 +123,26 @@ def _inspect(data):
         layout['patches'].append({'rva': rva, 'file_offset': offset,
                                   'expected': data[offset:offset + size].hex()})
 
-    catalog = unique('catalog', rb'\x48\x8b\x54\x24.\x48\x83\xfa\x1c\x74\x04\x31\xc9\xeb')
-    calls = []
     code_rva, code = functions['catalog']
-    for match in re.finditer(rb'\xe8(.{4})\x89\xc1\x48\x8b\x44\x24.\xeb\x02\x31\xc9', code, re.DOTALL):
-        target = code_rva + match.start() + 5 + struct.unpack('<i', match[1])[0]
-        if target == functions['synthesize'][0]:
-            calls.append(code_rva + match.start())
-    require(len(calls) == 1 and code_rva + catalog.start() < calls[0], 'changed catalog synthesis call')
-    patch('catalog', code_rva + catalog.start(), 5)
-    layout['catalog_target'] = calls[0]
+    try:
+        catalog = unique('catalog', rb'\x48\x8b\x54\x24.\x48\x83\xfa\x1c\x74\x04\x31\xc9\xeb')
+        calls = []
+        for match in re.finditer(rb'\xe8(.{4})(?:\x48\x8b\x54\x24.)?\x89\xc1\x48\x8b\x44\x24.\xeb\x02\x31\xc9', code, re.DOTALL):
+            target = code_rva + match.start() + 5 + struct.unpack('<i', match[1])[0]
+            if target == functions['synthesize'][0]:
+                calls.append(code_rva + match.start())
+        require(len(calls) == 1 and code_rva + catalog.start() < calls[0], 'changed catalog synthesis call')
+        patch('catalog', code_rva + catalog.start(), 5)
+        layout['catalog_target'] = calls[0]
+    except ValueError:
+        branch = unique('catalog', rb'\x48\x83\xfb\x1c\x74\x04\x31\xc9\xeb.')
+        decorate = unique('catalog', rb'\x90\x84\xc9\x74\x07(\xb9\x01\x00\x00\x00\xeb.)')
+        dest = decorate.end() + struct.unpack('<b', decorate.group(1)[-1:])[0]
+        require(code_rva + branch.start() < code_rva + decorate.start() + 5, 'changed catalog decorate order')
+        require(0 <= dest <= len(code) - 7 and code[dest:dest + 7] == bytes.fromhex('884c243684c974'),
+                'changed catalog decorate branch')
+        patch('catalog', code_rva + branch.start(), 5)
+        layout['catalog_target'] = code_rva + decorate.start() + 5
     require(re.match(rb'\x49\x3b\x66\x10\x0f\x86....', functions['lookup'][1], re.DOTALL),
             'changed model lookup ABI')
     patch('lookup', functions['lookup'][0], 10)
