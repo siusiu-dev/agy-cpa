@@ -5,10 +5,13 @@ import json
 import threading
 import unittest
 
+import agy_cpa
 from agy_cpa import (
+    MAX_BAD_REQUEST_RETRIES,
     apply_proactive_output_cap,
     is_retryable_context_limit_error,
     is_retryable_cpa_error,
+    is_retryable_transient_bad_request,
     make_relay_handler,
     shrink_gemini_request_body,
 )
@@ -207,6 +210,101 @@ class RelayRetryTests(unittest.TestCase):
         self.assertEqual(calls[0][1]['generationConfig']['maxOutputTokens'], 65536)
         self.assertEqual(calls[1][1]['generationConfig']['maxOutputTokens'], 4096)
         self.assertLess(len(calls[2][1]['contents'][0]['parts'][0]['text']), 30000)
+
+    def test_is_retryable_transient_bad_request_classification(self):
+        vilao_err = (
+            b'{"error":{"code":"BAD_REQUEST","message":"The request body was rejected by the upstream '
+            b'provider as invalid (malformed messages, missing or wrong fields). Upstream detail: '
+            b'Bad Request","type":"invalid_request_error"}}'
+        )
+        cyrus_err = (
+            b'{"error":{"message":"[400]: {\\"status_code\\":400,\\"message\\":\\"Bad Request\\"}",'
+            b'"type":"invalid_request_error","code":"bad_request"}}'
+        )
+        cyrus_reordered = b'{"error":{"message":"[400]: {\\"message\\":\\"Bad Request\\",\\"status_code\\":400}"}}'
+        plain_bare = b'{"error":{"message":"Bad Request","type":"invalid_request_error"}}'
+        status_bare = b'{"status_code":400,"message":"Bad Request"}'
+
+        self.assertTrue(is_retryable_transient_bad_request(400, vilao_err))
+        self.assertTrue(is_retryable_transient_bad_request(400, cyrus_err))
+        self.assertTrue(is_retryable_transient_bad_request(400, cyrus_reordered))
+        self.assertTrue(is_retryable_transient_bad_request(400, plain_bare))
+        self.assertTrue(is_retryable_transient_bad_request(400, status_bare))
+
+        # Detailed 400s (token limit, schema/field error, signature error) must NOT match.
+        token_limit_err = (
+            b'{"error":{"code":"BAD_REQUEST","message":"The request body was rejected by the upstream '
+            b'provider as invalid (malformed messages, missing or wrong fields). Upstream detail: '
+            b'Please reduce the number of tokens in the input messages or the completion to fit within the limit."}}'
+        )
+        detailed_upstream = (
+            b'{"error":{"code":"BAD_REQUEST","message":"The request body was rejected by the upstream '
+            b'provider as invalid. Upstream detail: Bad Request: missing field tools"}}'
+        )
+        detailed_nested = (
+            b'{"error":{"message":"[400]: {\\"status_code\\":400,\\"message\\":\\"Bad Request: invalid schema\\"}"}}'
+        )
+        self.assertFalse(is_retryable_transient_bad_request(400, token_limit_err))
+        self.assertFalse(is_retryable_transient_bad_request(400, detailed_upstream))
+        self.assertFalse(is_retryable_transient_bad_request(400, detailed_nested))
+        self.assertFalse(is_retryable_transient_bad_request(400, b'{"error":{"message":"invalid argument"}}'))
+        self.assertFalse(is_retryable_transient_bad_request(400, b'{"error":{"message":"Corrupted thought signature."}}'))
+        self.assertFalse(is_retryable_transient_bad_request(400, b''))
+        self.assertFalse(is_retryable_transient_bad_request(500, vilao_err))
+        self.assertFalse(is_retryable_transient_bad_request(200, vilao_err))
+
+    def test_retries_bare_upstream_bad_request_400_through_streak_until_200_sse(self):
+        vilao_err = (
+            b'{"error":{"code":"BAD_REQUEST","message":"The request body was rejected by the upstream '
+            b'provider as invalid (malformed messages, missing or wrong fields). Upstream detail: '
+            b'Bad Request","type":"invalid_request_error"}}'
+        )
+        sse_ok = b'data: {"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}\n\n'
+        req = {
+            'contents': [{'role': 'user', 'parts': [{'text': 'keep untouched'}]}],
+            'generationConfig': {'maxOutputTokens': 32768},
+        }
+        orig_step = agy_cpa.TRANSIENT_400_BACKOFF_STEP
+        agy_cpa.TRANSIENT_400_BACKOFF_STEP = 0.0
+        try:
+            def respond(attempt, _body):
+                if attempt <= 6:
+                    return 400, 'application/json', vilao_err
+                return 200, 'text/event-stream', sse_ok
+
+            status, body, calls = self._run_relay_request(respond, payload=req)
+            self.assertEqual(status, 200)
+            self.assertEqual(body, sse_ok)
+            self.assertEqual(len(calls), 7)
+            for _path, sent_payload in calls:
+                self.assertEqual(sent_payload, req)
+        finally:
+            agy_cpa.TRANSIENT_400_BACKOFF_STEP = orig_step
+
+    def test_bare_upstream_bad_request_400_stops_after_retry_budget(self):
+        cyrus_err = (
+            b'{"error":{"message":"[400]: {\\"status_code\\":400,\\"message\\":\\"Bad Request\\"}",'
+            b'"type":"invalid_request_error","code":"bad_request"}}'
+        )
+        orig_step = agy_cpa.TRANSIENT_400_BACKOFF_STEP
+        agy_cpa.TRANSIENT_400_BACKOFF_STEP = 0.0
+        try:
+            status, body, calls = self._run_relay_request(lambda _a, _b: (400, 'application/json', cyrus_err))
+            self.assertEqual(status, 400)
+            self.assertEqual(body, cyrus_err)
+            self.assertEqual(len(calls), 1 + MAX_BAD_REQUEST_RETRIES)
+        finally:
+            agy_cpa.TRANSIENT_400_BACKOFF_STEP = orig_step
+
+    def test_detailed_upstream_bad_request_400_returns_immediately_without_retry(self):
+        err = (
+            b'{"error":{"code":"BAD_REQUEST","message":"The request body was rejected by the upstream '
+            b'provider as invalid. Upstream detail: Bad Request: invalid tool schema"}}'
+        )
+        status, body, calls = self._run_relay_request(lambda _a, _b: (400, 'application/json', err))
+        self.assertEqual(status, 400)
+        self.assertEqual(body, err)
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == '__main__':

@@ -104,9 +104,16 @@ RETRYABLE_CONTEXT_LIMIT_PATTERNS = (
 LARGE_PAYLOAD_HIGH_BYTES = 2_500_000
 LARGE_PAYLOAD_EXTREME_BYTES = 3_400_000
 RETRY_FALLBACK_MAX_OUTPUT_TOKENS = 4096
-RELAY_MAX_ATTEMPTS = 8
+RELAY_MAX_ATTEMPTS = 15
 MAX_CHAT_RETRIES = 3
 MAX_CONTEXT_RETRIES = 4
+MAX_BAD_REQUEST_RETRIES = 8
+TRANSIENT_400_BACKOFF_STEP = 0.2
+TRANSIENT_400_BACKOFF_MAX = 0.6
+_BARE_UPSTREAM_BAD_REQUEST_RE = re.compile(
+    r'(?:^|\bupstream detail:\s*)bad request\.?\s*$',
+    re.IGNORECASE,
+)
 
 
 def is_retryable_cpa_error(status, body):
@@ -123,6 +130,53 @@ def is_retryable_context_limit_error(status, body):
         return False
     lowered = body.lower()
     return any(pattern in lowered for pattern in RETRYABLE_CONTEXT_LIMIT_PATTERNS)
+
+
+def _extract_error_message(body):
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, ValueError):
+        return body.decode('utf-8', errors='replace').strip()
+    if isinstance(payload, dict):
+        err = payload.get('error')
+        if isinstance(err, dict) and isinstance(err.get('message'), str):
+            return err['message'].strip()
+        if isinstance(err, str):
+            return err.strip()
+        if isinstance(payload.get('message'), str):
+            return payload['message'].strip()
+    return ''
+
+
+def _is_bare_bad_request_message(message):
+    if not message:
+        return False
+    if _BARE_UPSTREAM_BAD_REQUEST_RE.search(message):
+        return True
+    prefix_match = re.fullmatch(r'(?:\[\s*400\s*\]\s*:\s*)?(\{.*\})', message, re.DOTALL)
+    if prefix_match:
+        try:
+            nested = json.loads(prefix_match.group(1))
+        except ValueError:
+            return False
+        if isinstance(nested, dict):
+            nested_msg = nested.get('message')
+            allowed_keys = {'status_code', 'message', 'code', 'type'}
+            if (
+                isinstance(nested_msg, str)
+                and nested.get('status_code', 400) == 400
+                and set(nested).issubset(allowed_keys)
+                and re.fullmatch(r'bad request\.?', nested_msg.strip(), re.IGNORECASE)
+            ):
+                return True
+    return False
+
+
+def is_retryable_transient_bad_request(status, body):
+    """Return True when upstream returned a bare HTTP 400 'Bad Request' without field detail."""
+    if status != 400 or not body:
+        return False
+    return _is_bare_bad_request_message(_extract_error_message(body))
 
 
 def _json_dumps_compact(payload):
@@ -330,6 +384,7 @@ def make_relay_handler(upstream, key, token, planner, executor, effort=None, deb
                 path = urllib.parse.urlunsplit(('', '', endpoint.path, endpoint.query, ''))
                 chat_retries = 0
                 context_retries = 0
+                bad_request_retries = 0
                 for _attempt in range(RELAY_MAX_ATTEMPTS):
                     conn = connection_type(endpoint.hostname, endpoint.port, timeout=300)
                     with conn_lock:
@@ -381,6 +436,28 @@ def make_relay_handler(upstream, key, token, planner, executor, effort=None, deb
                                     if cancelled.wait(0.1):
                                         return
                                     continue
+                            if bad_request_retries < MAX_BAD_REQUEST_RETRIES and is_retryable_transient_bad_request(
+                                response.status, error_body
+                            ):
+                                bad_request_retries += 1
+                                if debug:
+                                    print(
+                                        f'[agy-cpa] retrying transient upstream 400 Bad Request '
+                                        f'({bad_request_retries}/{MAX_BAD_REQUEST_RETRIES})',
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                with conn_lock:
+                                    connection = None
+                                    upstream_socket = None
+                                conn.close()
+                                delay = min(
+                                    TRANSIENT_400_BACKOFF_STEP * bad_request_retries,
+                                    TRANSIENT_400_BACKOFF_MAX,
+                                )
+                                if delay > 0 and cancelled.wait(delay):
+                                    return
+                                continue
                         self.send_response(response.status)
                         self.send_header('Content-Type', response.headers.get('Content-Type', 'application/json'))
                         self.send_header('Connection', 'close')
