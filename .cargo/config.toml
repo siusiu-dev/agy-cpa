@@ -1,0 +1,6 @@
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "C:\\ProgramData\\mingw64\\mingw64\\bin\\gcc.exe"
+rustflags = ["-C", "opt-level=3", "-C", "target-cpu=native"]
