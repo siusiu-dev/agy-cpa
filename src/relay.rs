@@ -1437,6 +1437,7 @@ pub struct RelayConfig {
     pub token: String,
     pub planner: String,
     pub executor: String,
+    pub search_model: Option<String>,
     pub effort: Option<String>,
     pub debug: bool,
     pub supervise: bool,
@@ -1602,15 +1603,30 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     };
     let alias = caps[1].to_string();
     let method = caps[2].to_string();
-    let role = classify_model_role(&alias);
-    let mut model = if role == "executor" { cfg.executor.clone() } else { cfg.planner.clone() };
-    if let Some(ref eff) = cfg.effort {
-        let base_m = re_effort_suffix().replace(&model, "").into_owned();
-        model = format!("{base_m}({eff})");
-    } else if is_web_search_request(&raw_body) {
-        let base_m = re_effort_suffix().replace(&model, "").into_owned();
-        model = format!("{base_m}(low)");
-    }
+    let is_search = is_web_search_request(&raw_body);
+    let mut role = classify_model_role(&alias);
+    let mut model = if is_search {
+        if let Some(ref sm) = cfg.search_model {
+            role = "search";
+            sm.clone()
+        } else {
+            let mut m = if role == "executor" { cfg.executor.clone() } else { cfg.planner.clone() };
+            let base_m = re_effort_suffix().replace(&m, "").into_owned();
+            if let Some(ref eff) = cfg.effort {
+                m = format!("{base_m}({eff})");
+            } else {
+                m = format!("{base_m}(low)");
+            }
+            m
+        }
+    } else {
+        let mut m = if role == "executor" { cfg.executor.clone() } else { cfg.planner.clone() };
+        if let Some(ref eff) = cfg.effort {
+            let base_m = re_effort_suffix().replace(&m, "").into_owned();
+            m = format!("{base_m}({eff})");
+        }
+        m
+    };
 
     let mut current_body = sanitize_gemini_request_body(&raw_body, &model);
     let mut planner_plan_mode = false;
@@ -1618,7 +1634,10 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     let exit_gate_active: bool;
     let pre_gate_reason: Option<String>;
 
-    if cfg.supervise && role == "executor" && method == "streamGenerateContent" {
+    if is_search && cfg.search_model.is_some() {
+        exit_gate_active = false;
+        pre_gate_reason = None;
+    } else if cfg.supervise && role == "executor" && method == "streamGenerateContent" {
         let sup = analyze_executor_supervision(&current_body, cfg.review_steps);
         current_body = sup.body;
         exit_gate_active = sup.eligible && !sup.circuit_open && (sup.pre_gate_reason.is_some() || !sup.waiting_for_background);

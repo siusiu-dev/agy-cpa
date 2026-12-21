@@ -39,6 +39,7 @@ agy-cpa.exe --planner deepseek-v4-1-flash-1017 --executor deepseek-v4-1-flash-10
 | `--base-url URL` | CPA API root (defaults to `http://127.0.0.1:8317`). |
 | `--planner MODEL` | Required CPA model ID for the planner role. |
 | `--executor MODEL` | Required CPA model ID for the executor (`worker`, `hydrogen`, `flash`, `lite`). |
+| `--search-model MODEL` | Optional CPA model ID for `googleSearch` web-search requests (alias: `--websearch-model`). |
 | `--effort LEVEL` | Requested effort: `low`, `medium`, `high`, `xhigh`, `max`. |
 | `--review-steps N` | Executor steps before forced planner review (`12` default, `0` uses `agy` default). |
 | `--plan-steps N` | Planner steps before injecting soft handoff note (`15` default, `0` disables). |

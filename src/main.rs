@@ -23,6 +23,7 @@ struct CliArgs {
     base_url: String,
     planner: String,
     executor: String,
+    search_model: Option<String>,
     effort: Option<String>,
     debug: bool,
     review_steps: usize,
@@ -42,6 +43,7 @@ fn print_help() {
          --base-url URL          CPA API root (default: http://127.0.0.1:8317)\n  \
          --planner MODEL         Required CPA model ID for the planner\n  \
          --executor MODEL        Required CPA model ID for the executor\n  \
+         --search-model MODEL    Optional CPA model ID for web search (googleSearch) requests\n  \
          --effort LEVEL          low | medium | high | xhigh | max\n  \
          --review-steps N        Executor steps before forced planner review (default: 12, 0=agy default)\n  \
          --plan-steps N          Planner steps before soft handoff reminder (default: 15, 0=disable)\n  \
@@ -60,6 +62,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut base_url = "http://127.0.0.1:8317".to_string();
     let mut planner: Option<String> = None;
     let mut executor: Option<String> = None;
+    let mut search_model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut debug = false;
     let mut review_steps = DEFAULT_SUPERVISOR_REVIEW_STEPS;
@@ -96,6 +99,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--base-url" => base_url = next_val(&mut i, a)?,
             "--planner" => planner = Some(next_val(&mut i, a)?),
             "--executor" => executor = Some(next_val(&mut i, a)?),
+            "--search-model" | "--websearch-model" => search_model = Some(next_val(&mut i, a)?),
             "--effort" => {
                 let v = next_val(&mut i, a)?;
                 if !matches!(v.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
@@ -131,6 +135,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let executor = executor.ok_or_else(|| "the following arguments are required: --executor".to_string())?;
     for m in [&planner, &executor] {
         if m.is_empty() || m.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
+            return Err("Model IDs must be nonempty and contain no whitespace".to_string());
+        }
+    }
+    if let Some(ref sm) = search_model {
+        if sm.is_empty() || sm.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
             return Err("Model IDs must be nonempty and contain no whitespace".to_string());
         }
     }
@@ -170,6 +179,7 @@ fn parse_args() -> Result<CliArgs, String> {
         base_url,
         planner,
         executor,
+        search_model,
         effort,
         debug,
         review_steps,
@@ -274,6 +284,7 @@ fn run() -> Result<u32, String> {
         token: token.clone(),
         planner: args.planner.clone(),
         executor: args.executor.clone(),
+        search_model: args.search_model.clone(),
         effort: args.effort.clone(),
         debug: args.debug,
         supervise: !args.no_supervise,
@@ -303,7 +314,8 @@ fn run() -> Result<u32, String> {
     final_args.extend(args.agy_args);
 
     let eff_str = args.effort.as_ref().map(|e| format!(" | effort={e}")).unwrap_or_default();
-    eprintln!("[agy-cpa] native Orchestrator (Rust -O3) | planner={} | executor={}{}", args.planner, args.executor, eff_str);
+    let search_str = args.search_model.as_ref().map(|s| format!(" | search={s}")).unwrap_or_default();
+    eprintln!("[agy-cpa] native Orchestrator (Rust -O3) | planner={} | executor={}{}{}", args.planner, args.executor, search_str, eff_str);
 
     let code_res = spawn_and_run_patched(&exe, &final_args, &env_list, &layout);
     relay.shutdown();
@@ -426,6 +438,7 @@ mod tests {
             token: "tok".to_string(),
             planner: "gpt-6.1-sol".to_string(),
             executor: "deepseek-v4-1-flash-1017".to_string(),
+            search_model: None,
             effort: Some("xhigh".to_string()),
             debug: false,
             supervise: true,
@@ -507,6 +520,7 @@ mod tests {
             token: "tok".to_string(),
             planner: "gpt-6.1-sol".to_string(),
             executor: "deepseek-v4-1-flash-1017".to_string(),
+            search_model: None,
             effort: None,
             debug: false,
             supervise: true,
@@ -536,5 +550,66 @@ mod tests {
 
         assert!(resp.contains("Get-ChildItem"), "unexpected resp: {resp}");
         assert!(!resp.contains("Reasoning output hit limit"), "unexpected truncation in resp: {resp}");
+    }
+
+    #[test]
+    fn test_search_model_flag_routes_web_search_only_when_set() {
+        let capture_path = |search_model: Option<&str>| -> String {
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let u_port = upstream.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = upstream.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let first_line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                    let _ = tx.send(first_line);
+                    let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+
+            let relay = start_relay(RelayConfig {
+                upstream_base: format!("http://127.0.0.1:{u_port}"),
+                key: "k".to_string(),
+                token: "tok".to_string(),
+                planner: "deepseek-v4-1-flash-1017".to_string(),
+                executor: "deepseek-v4-1-flash-1017".to_string(),
+                search_model: search_model.map(str::to_string),
+                effort: Some("xhigh".to_string()),
+                debug: false,
+                supervise: true,
+                review_steps: 12,
+                plan_steps: 15,
+                max_plan_steps: Some(30),
+            }).unwrap();
+
+            let payload = serde_json::to_vec(&json!({
+                "tools": [{"googleSearch": {}}],
+                "contents": [{"role": "user", "parts": [{"text": "search news"}]}]
+            })).unwrap();
+
+            let mut c = TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
+            let req = format!(
+                "POST /v1beta/models/gemini-2.5-flash:generateContent HTTP/1.1\r\nHost: 127.0.0.1\r\nx-goog-api-key: tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.write_all(&payload).unwrap();
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            relay.shutdown();
+            rx.recv().unwrap()
+        };
+
+        let with_flag = capture_path(Some("gemini-2.5-flash"));
+        assert!(with_flag.contains("/models/gemini-2.5-flash:generateContent"), "got: {with_flag}");
+
+        let without_flag = capture_path(None);
+        assert!(without_flag.contains("deepseek-v4-1-flash-1017%28xhigh%29"), "got: {without_flag}");
     }
 }
