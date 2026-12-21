@@ -108,8 +108,14 @@ fn build_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
 }
 
 fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
+    let mut sorted: Vec<(&str, &str)> = env
+        .iter()
+        .filter(|(k, _)| !k.is_empty() && !k.starts_with('='))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    sorted.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
     let mut block = Vec::new();
-    for (k, v) in env {
+    for (k, v) in sorted {
         let entry = format!("{k}={v}");
         block.extend(std::ffi::OsStr::new(&entry).encode_wide());
         block.push(0);

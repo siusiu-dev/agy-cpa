@@ -212,10 +212,20 @@ fn cleanup_signatures(profile_dir: &Path, candidates: &[PathBuf], debug: bool, l
     let _ = profile_dir;
 }
 
+fn canonical_clean(path: &Path) -> Result<PathBuf, String> {
+    let c = fs::canonicalize(path).map_err(|e| format!("Failed resolving agy binary: {e}"))?;
+    let s = c.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(rest))
+    } else {
+        Ok(c)
+    }
+}
+
 fn run() -> Result<u32, String> {
     let args = parse_args()?;
     let key = env::var("CPA_API_KEY").unwrap_or_default();
-    let exe = fs::canonicalize(&args.agy).map_err(|e| format!("Failed resolving agy binary: {e}"))?;
+    let exe = canonical_clean(&args.agy)?;
     let layout = inspect_binary(&exe)?;
 
     let orig_home = home_dir();
