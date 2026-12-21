@@ -404,6 +404,9 @@ mod tests {
                 let sse = format!("data: {}\n\n", serde_json::to_string(&ev).unwrap());
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
 
@@ -443,5 +446,85 @@ mod tests {
 
         assert!(resp.contains("read_file"));
         assert!(resp.contains("Refused mutating run_command in Plan mode"));
+    }
+
+    #[test]
+    fn test_live_thought_with_null_finish_reason_does_not_inject_truncation_recovery() {
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let u_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = upstream.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf);
+                let ev1 = json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"thought": true, "text": "T".repeat(250)}]},
+                        "finishReason": null
+                    }]
+                });
+                let ev2 = json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"thought": true, "text": "More thinking"}]},
+                        "finishReason": null
+                    }]
+                });
+                let ev3 = json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"CommandLine": "Get-ChildItem"}}}]},
+                        "finishReason": "STOP"
+                    }]
+                });
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                    serde_json::to_string(&ev1).unwrap(),
+                    serde_json::to_string(&ev2).unwrap(),
+                    serde_json::to_string(&ev3).unwrap(),
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+
+        let relay = start_relay(RelayConfig {
+            upstream_base: format!("http://127.0.0.1:{u_port}"),
+            key: "k".to_string(),
+            token: "tok".to_string(),
+            planner: "gpt-6.1-sol".to_string(),
+            executor: "deepseek-v4-1-flash-1017".to_string(),
+            effort: None,
+            debug: false,
+            supervise: true,
+            review_steps: 12,
+            plan_steps: 15,
+            max_plan_steps: Some(30),
+        }).unwrap();
+
+        let payload = serde_json::to_vec(&json!({
+            "tools": [{"functionDeclarations": [
+                {"name": "exit_plan_mode"},
+                {"name": "run_command"}
+            ]}],
+            "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nInspect.\n</USER_REQUEST>"}]}]
+        })).unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
+        let req = format!(
+            "POST /v1beta/models/gemini-4-carbon-medium:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: 127.0.0.1\r\nx-goog-api-key: tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        c.write_all(&payload).unwrap();
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap();
+        relay.shutdown();
+
+        assert!(resp.contains("Get-ChildItem"), "unexpected resp: {resp}");
+        assert!(!resp.contains("Reasoning output hit limit"), "unexpected truncation in resp: {resp}");
     }
 }

@@ -318,8 +318,8 @@ pub fn sanitize_gemini_request_body(body_bytes: &[u8], model: &str) -> Vec<u8> {
             if new_parts.is_empty() {
                 new_parts.push(json!({"text": " "}));
             }
-            *parts = new_parts;
         }
+        *parts = new_parts;
     }
     if changed {
         json_dumps_compact(&payload)
@@ -390,7 +390,11 @@ fn scrub_sse_event_obj(data_obj: &mut Value) -> (bool, bool) {
     let Some(cand) = data_obj.get_mut("candidates").and_then(|v| v.as_array_mut()).and_then(|a| a.first_mut()) else {
         return (false, false);
     };
-    let has_finish = cand.get("finishReason").is_some();
+    let has_finish = cand
+        .get("finishReason")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
     let Some(parts) = cand.get_mut("content").and_then(|v| v.get_mut("parts")).and_then(|v| v.as_array_mut()) else {
         return (false, false);
     };
@@ -489,7 +493,9 @@ fn is_suspect_only_text_event(data_obj: &Value) -> bool {
         let Some(pmap) = part.as_object() else {
             return false;
         };
-        if pmap.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) || pmap.contains_key("functionCall") {
+        if pmap.get("thought").and_then(|v| v.as_bool()).unwrap_or(false)
+            || pmap.get("functionCall").map(|v| !v.is_null()).unwrap_or(false)
+        {
             return false;
         }
         let Some(text) = pmap.get("text").and_then(|v| v.as_str()) else {
@@ -599,9 +605,7 @@ fn strip_broken_tool_calls_in_sse_obj(data_obj: &mut Value) -> (bool, bool) {
         }
         new_parts.push(part);
     }
-    if changed {
-        *parts = new_parts;
-    }
+    *parts = new_parts;
     (changed, has_valid)
 }
 
@@ -1912,13 +1916,17 @@ impl SseStreamState {
                 stripped_broken = sb;
             }
             if let Some(cand) = data_obj.get("candidates").and_then(|v| v.as_array()).and_then(|a| a.first()) {
-                event_has_finish = cand.get("finishReason").is_some();
+                event_has_finish = cand
+                    .get("finishReason")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
                 if event_has_finish {
                     self.saw_finish_reason = true;
                 }
                 if let Some(parts) = cand.get("content").and_then(|c| c.get("parts")).and_then(|p| p.as_array()) {
                     for part in parts {
-                        if part.get("functionCall").is_some() {
+                        if part.get("functionCall").map(|v| v.is_object()).unwrap_or(false) {
                             self.saw_tool_call = true;
                             let fc_name = part["functionCall"].get("name").and_then(|v| v.as_str());
                             if fc_name == Some("enter_plan_mode") {
