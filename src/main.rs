@@ -30,6 +30,7 @@ struct CliArgs {
     plan_steps: usize,
     max_plan_steps: Option<usize>,
     no_supervise: bool,
+    endless_goal: bool,
     skills_dir: Vec<PathBuf>,
     agy_args: Vec<String>,
 }
@@ -49,6 +50,7 @@ fn print_help() {
          --plan-steps N          Planner steps before soft handoff reminder (default: 15, 0=disable)\n  \
          --max-plan-steps N      Hard cap on planner steps before closing investigation tools (0=disable)\n  \
          --no-supervise          Disable relay-enforced executor-to-planner review gates\n  \
+         --endless-goal          Never allow AI to stop when running /goal (continuous loop)\n  \
          --skills-dir PATH       Additional directory of skill bundles (repeatable)\n  \
          --debug                 Print CPA request routing diagnostics\n  \
          -h, --help              Show this help"
@@ -69,6 +71,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut plan_steps = DEFAULT_SUPERVISOR_PLAN_STEPS;
     let mut max_plan_steps: Option<usize> = None;
     let mut no_supervise = false;
+    let mut endless_goal = false;
     let mut skills_dir = Vec::new();
     let mut agy_args = Vec::new();
 
@@ -109,6 +112,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--debug" => debug = true,
             "--no-supervise" => no_supervise = true,
+            "--endless-goal" | "--goal-endless" | "--forever-goal" => endless_goal = true,
             "--review-steps" => {
                 let v = next_val(&mut i, a)?;
                 review_steps = v.parse::<usize>().map_err(|_| "--review-steps must be >= 0".to_string())?;
@@ -186,6 +190,7 @@ fn parse_args() -> Result<CliArgs, String> {
         plan_steps,
         max_plan_steps: effective_max_plan_steps,
         no_supervise,
+        endless_goal,
         skills_dir,
         agy_args,
     })
@@ -291,6 +296,7 @@ fn run() -> Result<u32, String> {
         review_steps: args.review_steps,
         plan_steps: args.plan_steps,
         max_plan_steps: args.max_plan_steps,
+        endless_goal: args.endless_goal,
     })?;
 
     let mut env_list: Vec<(String, String)> = env::vars()
@@ -315,7 +321,8 @@ fn run() -> Result<u32, String> {
 
     let eff_str = args.effort.as_ref().map(|e| format!(" | effort={e}")).unwrap_or_default();
     let search_str = args.search_model.as_ref().map(|s| format!(" | search={s}")).unwrap_or_default();
-    eprintln!("[agy-cpa] native Orchestrator (Rust -O3) | planner={} | executor={}{}{}", args.planner, args.executor, search_str, eff_str);
+    let endless_str = if args.endless_goal { " | endless-goal" } else { "" };
+    eprintln!("[agy-cpa] native Orchestrator (Rust -O3) | planner={} | executor={}{}{}{}", args.planner, args.executor, search_str, eff_str, endless_str);
 
     let code_res = spawn_and_run_patched(&exe, &final_args, &env_list, &layout);
     relay.shutdown();
@@ -392,12 +399,12 @@ mod tests {
             contents.push(json!({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}]}));
         }
         let body = serde_json::to_vec(&json!({"tools": tools, "contents": contents})).unwrap();
-        let soft = analyze_planner_supervision(&body, 2, Some(4));
+        let soft = analyze_planner_supervision(&body, 2, Some(4), false);
         assert!(soft.eligible && !soft.hard_cap_active);
         let soft_json: serde_json::Value = serde_json::from_slice(&soft.body).unwrap();
         assert_eq!(soft_json["tools"][0]["functionDeclarations"].as_array().unwrap().len(), 4);
 
-        let hard = analyze_planner_supervision(&body, 1, Some(2));
+        let hard = analyze_planner_supervision(&body, 1, Some(2), false);
         assert!(hard.eligible && hard.hard_cap_active);
         let hard_json: serde_json::Value = serde_json::from_slice(&hard.body).unwrap();
         assert_eq!(hard_json["tools"][0]["functionDeclarations"].as_array().unwrap().len(), 2);
@@ -445,6 +452,7 @@ mod tests {
             review_steps: 12,
             plan_steps: 15,
             max_plan_steps: Some(30),
+            endless_goal: false,
         }).unwrap();
 
         let payload = serde_json::to_vec(&json!({
@@ -527,6 +535,7 @@ mod tests {
             review_steps: 12,
             plan_steps: 15,
             max_plan_steps: Some(30),
+            endless_goal: false,
         }).unwrap();
 
         let payload = serde_json::to_vec(&json!({
@@ -570,6 +579,9 @@ mod tests {
                         sse.len()
                     );
                     let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             });
 
@@ -586,6 +598,7 @@ mod tests {
                 review_steps: 12,
                 plan_steps: 15,
                 max_plan_steps: Some(30),
+                endless_goal: false,
             }).unwrap();
 
             let payload = serde_json::to_vec(&json!({
@@ -611,5 +624,86 @@ mod tests {
 
         let without_flag = capture_path(None);
         assert!(without_flag.contains("deepseek-v4-1-flash-1017%28xhigh%29"), "got: {without_flag}");
+    }
+
+    #[test]
+    fn test_endless_goal_flag_prevents_stopping_only_when_goal_used() {
+        let run_case = |endless_goal: bool, role_alias: &str, prompt_text: &str| -> String {
+            let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let u_port = upstream.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = upstream.accept() {
+                    let mut buf = [0u8; 8192];
+                    let _ = s.read(&mut buf);
+                    let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All tasks finished cleanly.\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+
+            let relay = start_relay(RelayConfig {
+                upstream_base: format!("http://127.0.0.1:{u_port}"),
+                key: "k".to_string(),
+                token: "tok".to_string(),
+                planner: "deepseek-v4-1-flash-1017".to_string(),
+                executor: "deepseek-v4-1-flash-1017".to_string(),
+                search_model: None,
+                effort: None,
+                debug: false,
+                supervise: true,
+                review_steps: 12,
+                plan_steps: 15,
+                max_plan_steps: Some(30),
+                endless_goal,
+            }).unwrap();
+
+            let payload = serde_json::to_vec(&json!({
+                "tools": [{"functionDeclarations": [
+                    {"name": "exit_plan_mode"},
+                    {"name": "enter_plan_mode"},
+                    {"name": "read_file"}
+                ]}],
+                "contents": [{"role": "user", "parts": [{"text": prompt_text}]}]
+            })).unwrap();
+            // Note: planner has exit_plan_mode only, executor has enter_plan_mode only
+            let mut p: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            if role_alias.contains("worker") {
+                p["tools"][0]["functionDeclarations"] = json!([{"name": "enter_plan_mode"}, {"name": "read_file"}]);
+            } else {
+                p["tools"][0]["functionDeclarations"] = json!([{"name": "exit_plan_mode"}, {"name": "read_file"}]);
+            }
+            let body = serde_json::to_vec(&p).unwrap();
+
+            let mut c = TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
+            let req = format!(
+                "POST /v1beta/models/{role_alias}:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: 127.0.0.1\r\nx-goog-api-key: tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.write_all(&body).unwrap();
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            relay.shutdown();
+            resp
+        };
+
+        // 1) Planner with --endless-goal + /goal -> cannot stop with plain text; forced into exit_plan_mode
+        let planner_goal = run_case(true, "gemini-4-carbon-medium", "<USER_REQUEST>\n/goal audit everything\n</USER_REQUEST>");
+        assert!(planner_goal.contains("exit_plan_mode"), "got: {planner_goal}");
+
+        // 2) Planner with --endless-goal WITHOUT /goal -> normal plain-text stop allowed
+        let planner_normal = run_case(true, "gemini-4-carbon-medium", "<USER_REQUEST>\nJust answer this question.\n</USER_REQUEST>");
+        assert!(planner_normal.contains("All tasks finished cleanly."), "got: {planner_normal}");
+        assert!(!planner_normal.contains("exit_plan_mode"), "got: {planner_normal}");
+
+        // 3) Executor with --endless-goal + /goal -> forced back via enter_plan_mode
+        let exec_goal = run_case(true, "gemini-2.5-pro-worker", "<USER_REQUEST>\n/goal keep improving\n</USER_REQUEST>");
+        assert!(exec_goal.contains("enter_plan_mode"), "got: {exec_goal}");
     }
 }

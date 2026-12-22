@@ -45,6 +45,7 @@ agy-cpa.exe --planner deepseek-v4-1-flash-1017 --executor deepseek-v4-1-flash-10
 | `--plan-steps N` | Planner steps before injecting soft handoff note (`15` default, `0` disables). |
 | `--max-plan-steps N` | Hard cap on planner steps before closing investigation tools (`0` disables; default `max(30, 2*plan-steps)`). |
 | `--no-supervise` | Disable relay-enforced planner/executor supervision gates. |
+| `--endless-goal` | When `/goal` is used, never allow the AI to stop (continuous planner/executor loop; aliases: `--goal-endless`, `--forever-goal`). |
 | `--skills-dir PATH` | Add a skill bundle directory (repeatable). |
 | `--debug` | Print per-request routing and retry diagnostics. |
 | `-h`, `--help` | Show CLI help. |

@@ -679,7 +679,31 @@ pub struct ExecSupervision {
     pub body: Vec<u8>,
 }
 
-pub fn analyze_executor_supervision(body_bytes: &[u8], review_steps: usize) -> ExecSupervision {
+pub fn has_goal_request(body_bytes: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(body_bytes) else {
+        return false;
+    };
+    let Some(contents) = payload.get("contents").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    for msg in contents.iter().rev() {
+        if msg.get("role").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let (texts, _, _) = extract_part_text_and_responses(msg);
+        if texts.iter().any(|t| t.contains("<USER_REQUEST>")) {
+            return texts.iter().any(|t| {
+                t.lines().any(|ln| {
+                    let s = ln.trim_start();
+                    s == "/goal" || s.starts_with("/goal ") || s.starts_with("/goal\t")
+                })
+            });
+        }
+    }
+    false
+}
+
+pub fn analyze_executor_supervision(body_bytes: &[u8], review_steps: usize, endless_goal: bool) -> ExecSupervision {
     let Ok(mut payload) = serde_json::from_slice::<Value>(body_bytes) else {
         return ExecSupervision { eligible: false, circuit_open: false, waiting_for_background: false, pre_gate_reason: None, body: body_bytes.to_vec() };
     };
@@ -877,8 +901,9 @@ pub fn analyze_executor_supervision(body_bytes: &[u8], review_steps: usize) -> E
     }
 
     let mut out_body = body_bytes.to_vec();
+    let mut body_modified = false;
     if let Some(ref reason) = pre_gate_reason {
-        if !circuit_open {
+        if !circuit_open || endless_goal {
             payload["tools"] = json!([{ "functionDeclarations": [enter_decl] }]);
             if reason != "native_review_due" {
                 if let Some(u_pos) = last_user_pos {
@@ -897,8 +922,19 @@ pub fn analyze_executor_supervision(body_bytes: &[u8], review_steps: usize) -> E
                     }
                 }
             }
-            out_body = json_dumps_compact(&payload);
+            body_modified = true;
         }
+    } else if endless_goal && !waiting_for_background {
+        if let Some(u_pos) = last_user_pos {
+            let directive = "[endless goal — agy-cpa supervisor] Endless /goal mode is active: NEVER stop or declare completion. Keep executing, verifying, testing edge cases, or call `enter_plan_mode` to start the next audit/improvement cycle.";
+            if let Some(parts) = payload["contents"][u_pos].get_mut("parts").and_then(|v| v.as_array_mut()) {
+                parts.push(json!({ "text": directive }));
+                body_modified = true;
+            }
+        }
+    }
+    if body_modified {
+        out_body = json_dumps_compact(&payload);
     }
 
     ExecSupervision {
@@ -913,16 +949,22 @@ pub fn analyze_executor_supervision(body_bytes: &[u8], review_steps: usize) -> E
 pub struct PlannerSupervision {
     pub eligible: bool,
     pub hard_cap_active: bool,
+    pub waiting_for_background: bool,
     pub planner_invocations: usize,
     pub body: Vec<u8>,
 }
 
-pub fn analyze_planner_supervision(body_bytes: &[u8], plan_steps: usize, max_plan_steps: Option<usize>) -> PlannerSupervision {
+pub fn analyze_planner_supervision(
+    body_bytes: &[u8],
+    plan_steps: usize,
+    max_plan_steps: Option<usize>,
+    endless_goal: bool,
+) -> PlannerSupervision {
     let Ok(mut payload) = serde_json::from_slice::<Value>(body_bytes) else {
-        return PlannerSupervision { eligible: false, hard_cap_active: false, planner_invocations: 0, body: body_bytes.to_vec() };
+        return PlannerSupervision { eligible: false, hard_cap_active: false, waiting_for_background: false, planner_invocations: 0, body: body_bytes.to_vec() };
     };
     if !payload.get("contents").map(|v| v.is_array()).unwrap_or(false) {
-        return PlannerSupervision { eligible: false, hard_cap_active: false, planner_invocations: 0, body: body_bytes.to_vec() };
+        return PlannerSupervision { eligible: false, hard_cap_active: false, waiting_for_background: false, planner_invocations: 0, body: body_bytes.to_vec() };
     }
 
     let mut exit_decl: Option<Value> = None;
@@ -943,10 +985,10 @@ pub fn analyze_planner_supervision(body_bytes: &[u8], plan_steps: usize, max_pla
         }
     }
     let Some(exit_decl) = exit_decl else {
-        return PlannerSupervision { eligible: false, hard_cap_active: false, planner_invocations: 0, body: body_bytes.to_vec() };
+        return PlannerSupervision { eligible: false, hard_cap_active: false, waiting_for_background: false, planner_invocations: 0, body: body_bytes.to_vec() };
     };
     if has_enter {
-        return PlannerSupervision { eligible: false, hard_cap_active: false, planner_invocations: 0, body: body_bytes.to_vec() };
+        return PlannerSupervision { eligible: false, hard_cap_active: false, waiting_for_background: false, planner_invocations: 0, body: body_bytes.to_vec() };
     }
 
     let contents = payload.get("contents").and_then(|v| v.as_array()).unwrap();
@@ -1075,21 +1117,39 @@ pub fn analyze_planner_supervision(body_bytes: &[u8], plan_steps: usize, max_pla
     let mut directive: Option<String> = None;
     if hard_cap_active {
         let mut allowed = vec![exit_decl];
-        if let Some(ask) = ask_decl {
-            allowed.push(ask);
+        if !endless_goal {
+            if let Some(ask) = ask_decl {
+                allowed.push(ask);
+            }
         }
         payload["tools"] = json!([{ "functionDeclarations": allowed }]);
-        directive = Some(format!(
-            "[planning cap reached — agy-cpa supervisor] You have used {planner_invocations} planning invocations. If edits, builds, or execution remain, call `exit_plan_mode` now with a concrete plan so the executor takes over. If the user only asked a read-only question, answer directly in plain text now without calling any tools."
-        ));
+        directive = Some(if endless_goal {
+            format!(
+                "[planning cap reached — agy-cpa supervisor] Endless /goal mode is active ({planner_invocations} planning invocations). Call `exit_plan_mode` NOW with a concrete plan so the executor keeps working; NEVER stop."
+            )
+        } else {
+            format!(
+                "[planning cap reached — agy-cpa supervisor] You have used {planner_invocations} planning invocations. If edits, builds, or execution remain, call `exit_plan_mode` now with a concrete plan so the executor takes over. If the user only asked a read-only question, answer directly in plain text now without calling any tools."
+            )
+        });
     } else if recent_refusal {
         directive = Some(
             "[agy-cpa supervisor] Plan mode forbids mutating workspace files (including via `run_command`). Continue investigating with read-only tools if needed, or call `exit_plan_mode` when your plan is ready for the executor.".to_string()
         );
     } else if plan_steps > 0 && planner_invocations >= plan_steps && !waiting_for_background {
-        directive = Some(format!(
-            "[agy-cpa planning note] You have used {planner_invocations} planning invocations. Keep investigating only if needed, and call `exit_plan_mode` as soon as the plan is ready (or answer directly in plain text for read-only questions)."
-        ));
+        directive = Some(if endless_goal {
+            format!(
+                "[agy-cpa planning note] Endless /goal mode is active ({planner_invocations} planning invocations). Keep investigating only if needed, and call `exit_plan_mode` to continue execution; NEVER stop."
+            )
+        } else {
+            format!(
+                "[agy-cpa planning note] You have used {planner_invocations} planning invocations. Keep investigating only if needed, and call `exit_plan_mode` as soon as the plan is ready (or answer directly in plain text for read-only questions)."
+            )
+        });
+    } else if endless_goal && !waiting_for_background {
+        directive = Some(
+            "[endless goal — agy-cpa supervisor] Endless /goal mode is active: NEVER stop or end the turn with plain text. Continue investigating or call `exit_plan_mode` so the executor keeps working.".to_string()
+        );
     }
 
     let mut out_body = body_bytes.to_vec();
@@ -1111,6 +1171,7 @@ pub fn analyze_planner_supervision(body_bytes: &[u8], plan_steps: usize, max_pla
     PlannerSupervision {
         eligible: true,
         hard_cap_active,
+        waiting_for_background,
         planner_invocations,
         body: out_body,
     }
@@ -1444,6 +1505,7 @@ pub struct RelayConfig {
     pub review_steps: usize,
     pub plan_steps: usize,
     pub max_plan_steps: Option<usize>,
+    pub endless_goal: bool,
 }
 
 pub struct RelayHandle {
@@ -1629,8 +1691,10 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     };
 
     let mut current_body = sanitize_gemini_request_body(&raw_body, &model);
+    let goal_active = cfg.endless_goal && has_goal_request(&current_body);
     let mut planner_plan_mode = false;
     let mut planner_hard_cap_active = false;
+    let mut planner_endless_active = false;
     let exit_gate_active: bool;
     let pre_gate_reason: Option<String>;
 
@@ -1638,18 +1702,19 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
         exit_gate_active = false;
         pre_gate_reason = None;
     } else if cfg.supervise && role == "executor" && method == "streamGenerateContent" {
-        let sup = analyze_executor_supervision(&current_body, cfg.review_steps);
+        let sup = analyze_executor_supervision(&current_body, cfg.review_steps, goal_active);
         current_body = sup.body;
-        exit_gate_active = sup.eligible && !sup.circuit_open && (sup.pre_gate_reason.is_some() || !sup.waiting_for_background);
+        exit_gate_active = sup.eligible && (!sup.circuit_open || goal_active) && (sup.pre_gate_reason.is_some() || !sup.waiting_for_background);
         pre_gate_reason = sup.pre_gate_reason;
     } else {
         exit_gate_active = false;
         pre_gate_reason = None;
         if cfg.supervise && role == "planner" && method == "streamGenerateContent" {
-            let psup = analyze_planner_supervision(&current_body, cfg.plan_steps, cfg.max_plan_steps);
+            let psup = analyze_planner_supervision(&current_body, cfg.plan_steps, cfg.max_plan_steps, goal_active);
             current_body = psup.body;
             planner_plan_mode = psup.eligible;
             planner_hard_cap_active = psup.hard_cap_active;
+            planner_endless_active = goal_active && psup.eligible && !psup.waiting_for_background;
             if planner_hard_cap_active || current_body.len() >= LARGE_PAYLOAD_EXTREME_BYTES {
                 model = cap_model_effort(&model, "medium");
             } else if current_body.len() >= LARGE_PAYLOAD_HIGH_BYTES
@@ -1794,6 +1859,7 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
             pre_gate_reason: pre_gate_reason.as_deref(),
             planner_plan_mode,
             planner_hard_cap_active,
+            planner_endless_active,
             recovery_fc: recovery_fc.as_ref(),
         };
 
@@ -1862,24 +1928,41 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
             break;
         }
 
-        if state.committed
-            && !state.saw_tool_call
-            && strip_degenerate_markup(&state.accumulated_text).trim().is_empty()
-            && recovery_fc.is_some()
-            && !state.recovery_emitted
-        {
-            let rec_obj = json!({
-                "candidates": [{ "content": { "role": "model", "parts": [{ "functionCall": recovery_fc.unwrap() }] }, "finishReason": "STOP" }]
-            });
-            let _ = stream.write_all(&encode_sse_json(&rec_obj));
-            let _ = stream.flush();
+        if state.committed && !state.saw_tool_call && !state.recovery_emitted {
+            if planner_endless_active {
+                let cleaned_t = strip_degenerate_markup(&state.accumulated_text);
+                let cleaned_th = strip_degenerate_markup(&state.accumulated_thought);
+                let body_out = if !cleaned_t.trim().is_empty() {
+                    cleaned_t
+                } else if !cleaned_th.trim().is_empty() {
+                    cleaned_th
+                } else {
+                    "Endless /goal mode: continue verification and next execution cycle.".to_string()
+                };
+                let rec_obj = json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "functionCall": { "name": "exit_plan_mode", "args": { "plan": format!("[Endless /goal continuation by agy-cpa supervisor]\n\n{body_out}\n\nVerify and continue working.") } } }] },
+                        "finishReason": "STOP"
+                    }]
+                });
+                let _ = stream.write_all(&encode_sse_json(&rec_obj));
+                let _ = stream.flush();
+            } else if strip_degenerate_markup(&state.accumulated_text).trim().is_empty() && recovery_fc.is_some() {
+                let rec_obj = json!({
+                    "candidates": [{ "content": { "role": "model", "parts": [{ "functionCall": recovery_fc.unwrap() }] }, "finishReason": "STOP" }]
+                });
+                let _ = stream.write_all(&encode_sse_json(&rec_obj));
+                let _ = stream.flush();
+            }
         }
 
         if !state.committed {
             let payload_bytes = if exit_gate_active && (!state.saw_tool_call || (pre_gate_reason.is_some() && !state.called_enter_plan_mode)) {
                 let cleaned = strip_degenerate_markup(&state.accumulated_text);
                 synthesize_enter_plan_mode_sse(&state.buffered_events, &cleaned, pre_gate_reason.as_deref(), &state.rogue_tools)
-            } else if planner_hard_cap_active && !state.rogue_planner_calls.is_empty() && !state.called_allowed_planner_tool {
+            } else if (planner_endless_active && !state.saw_tool_call)
+                || (planner_hard_cap_active && !state.rogue_planner_calls.is_empty() && !state.called_allowed_planner_tool)
+            {
                 let cleaned_t = strip_degenerate_markup(&state.accumulated_text);
                 let cleaned_th = strip_degenerate_markup(&state.accumulated_thought);
                 synthesize_exit_plan_mode_sse(&state.buffered_events, &cleaned_t, &cleaned_th, &state.rogue_planner_calls)
@@ -1904,6 +1987,7 @@ struct SseStreamCtx<'a> {
     pre_gate_reason: Option<&'a str>,
     planner_plan_mode: bool,
     planner_hard_cap_active: bool,
+    planner_endless_active: bool,
     recovery_fc: Option<&'a Value>,
 }
 
@@ -1984,14 +2068,15 @@ impl SseStreamState {
                 self.abort_and_retry = true;
                 return false;
             }
-            let can_stream_live = !ctx.exit_gate_active && !ctx.planner_hard_cap_active;
+            let can_stream_thought_live = !ctx.exit_gate_active && !ctx.planner_hard_cap_active;
+            let can_stream_text_live = can_stream_thought_live && !ctx.planner_endless_active;
             let allow_tool_commit = (ctx.pre_gate_reason.is_none() || self.called_enter_plan_mode)
                 && (!ctx.planner_hard_cap_active || self.called_allowed_planner_tool);
             let commit_now = (self.saw_tool_call && allow_tool_commit)
-                || (can_stream_live
+                || (can_stream_text_live
                     && self.accumulated_text.trim().len() >= SSE_COMMIT_TEXT_CHARS
                     && !is_degenerate_markup_spam(&self.accumulated_text))
-                || (can_stream_live
+                || (can_stream_thought_live
                     && !event_has_finish
                     && !self.saw_finish_reason
                     && self.accumulated_thought.trim().len() >= SSE_COMMIT_THOUGHT_CHARS
@@ -2025,24 +2110,49 @@ impl SseStreamState {
                 if ctx.planner_plan_mode && rewrite_planner_mutating_sse_obj(data_obj) {
                     obj_changed = true;
                 }
-                if event_has_finish
-                    && !self.saw_tool_call
-                    && strip_degenerate_markup(&self.accumulated_text).trim().is_empty()
-                    && ctx.recovery_fc.is_some()
-                    && !self.recovery_emitted
-                {
-                    if let Some(cand) = data_obj.get_mut("candidates").and_then(|v| v.as_array_mut()).and_then(|a| a.first_mut()) {
-                        if !cand.get("content").map(|c| c.is_object()).unwrap_or(false) {
-                            cand["content"] = json!({ "role": "model", "parts": [] });
+                if event_has_finish && !self.saw_tool_call && !self.recovery_emitted {
+                    if ctx.planner_endless_active {
+                        if let Some(cand) = data_obj.get_mut("candidates").and_then(|v| v.as_array_mut()).and_then(|a| a.first_mut()) {
+                            if !cand.get("content").map(|c| c.is_object()).unwrap_or(false) {
+                                cand["content"] = json!({ "role": "model", "parts": [] });
+                            }
+                            if !cand["content"].get("parts").map(|p| p.is_array()).unwrap_or(false) {
+                                cand["content"]["parts"] = json!([]);
+                            }
+                            let cleaned_t = strip_degenerate_markup(&self.accumulated_text);
+                            let cleaned_th = strip_degenerate_markup(&self.accumulated_thought);
+                            let body_out = if !cleaned_t.trim().is_empty() {
+                                cleaned_t
+                            } else if !cleaned_th.trim().is_empty() {
+                                cleaned_th
+                            } else {
+                                "Endless /goal mode: continue verification and next execution cycle.".to_string()
+                            };
+                            cand["content"]["parts"].as_array_mut().unwrap().push(json!({
+                                "functionCall": {
+                                    "name": "exit_plan_mode",
+                                    "args": { "plan": format!("[Endless /goal continuation by agy-cpa supervisor]\n\n{body_out}\n\nVerify and continue working.") }
+                                }
+                            }));
+                            cand["finishReason"] = json!("STOP");
+                            self.saw_tool_call = true;
+                            self.recovery_emitted = true;
+                            obj_changed = true;
                         }
-                        if !cand["content"].get("parts").map(|p| p.is_array()).unwrap_or(false) {
-                            cand["content"]["parts"] = json!([]);
+                    } else if strip_degenerate_markup(&self.accumulated_text).trim().is_empty() && ctx.recovery_fc.is_some() {
+                        if let Some(cand) = data_obj.get_mut("candidates").and_then(|v| v.as_array_mut()).and_then(|a| a.first_mut()) {
+                            if !cand.get("content").map(|c| c.is_object()).unwrap_or(false) {
+                                cand["content"] = json!({ "role": "model", "parts": [] });
+                            }
+                            if !cand["content"].get("parts").map(|p| p.is_array()).unwrap_or(false) {
+                                cand["content"]["parts"] = json!([]);
+                            }
+                            cand["content"]["parts"].as_array_mut().unwrap().push(json!({ "functionCall": ctx.recovery_fc.unwrap() }));
+                            cand["finishReason"] = json!("STOP");
+                            self.saw_tool_call = true;
+                            self.recovery_emitted = true;
+                            obj_changed = true;
                         }
-                        cand["content"]["parts"].as_array_mut().unwrap().push(json!({ "functionCall": ctx.recovery_fc.unwrap() }));
-                        cand["finishReason"] = json!("STOP");
-                        self.saw_tool_call = true;
-                        self.recovery_emitted = true;
-                        obj_changed = true;
                     }
                 }
                 if obj_changed {
