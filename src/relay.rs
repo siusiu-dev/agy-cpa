@@ -1,4 +1,5 @@
 use crate::repair_signatures::CARRIERS;
+use crate::planner_failover::{PlannerFailover, PlannerRoute};
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -8,7 +9,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const LARGE_PAYLOAD_HIGH_BYTES: usize = 2_500_000;
 pub const LARGE_PAYLOAD_EXTREME_BYTES: usize = 3_400_000;
@@ -137,6 +138,103 @@ fn re_planner_shell_mutation() -> &'static Regex {
     })
 }
 
+fn native_swarm_role_text(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    if text.starts_with("<swarm_worker>") {
+        return Some(text);
+    }
+    let mut offset = 0;
+    let mut section: Option<&str> = None;
+    let mut depth = 0usize;
+    let mut fence: Option<(u8, usize)> = None;
+    for raw_line in text.split_inclusive('\n') {
+        offset += raw_line.len();
+        let line = raw_line.trim();
+        if let Some((marker, min_length)) = fence {
+            let length = line.bytes().take_while(|&b| b == marker).count();
+            if length >= min_length && line[length..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        let marker = line.as_bytes().first().copied().unwrap_or_default();
+        if marker == b'`' || marker == b'~' {
+            let length = line.bytes().take_while(|&b| b == marker).count();
+            if length >= 3 {
+                fence = Some((marker, length));
+                continue;
+            }
+        }
+        let Some(tag) = line.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+            continue;
+        };
+        let (closing, name) = tag.strip_prefix('/').map(|s| (true, s)).unwrap_or((false, tag));
+        let mut bytes = name.bytes();
+        if !matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            continue;
+        }
+        if let Some(outer) = section {
+            if name == outer {
+                if closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        section = None;
+                        if name == "user_information" {
+                            return Some(&text[offset..]);
+                        }
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+        } else if !closing {
+            section = Some(name);
+            depth = 1;
+        }
+    }
+    None
+}
+
+pub fn is_swarm_worker_request(body_bytes: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(body_bytes) else {
+        return false;
+    };
+    let system = payload.get("systemInstruction").or_else(|| payload.get("system_instruction"));
+    let Some(parts) = system.and_then(|v| v.get("parts")).and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let text = parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Only the native root section establishes identity, not tags inside skills or code examples.
+    let Some(role_text) = native_swarm_role_text(&text) else {
+        return false;
+    };
+    let mut lines = role_text.trim_start().lines();
+    if lines.next().map(str::trim) != Some("<swarm_worker>") {
+        return false;
+    }
+    let name = lines
+        .next()
+        .map(str::trim)
+        .and_then(|line| line.strip_prefix("You are "))
+        .and_then(|line| line.strip_suffix(", one agent in a swarm working together on one task."));
+    name.map(|name| !name.trim().is_empty()).unwrap_or(false)
+        && lines.any(|line| line.trim() == "</swarm_worker>")
+}
+
+pub fn classify_request_role(alias: &str, body_bytes: &[u8]) -> &'static str {
+    if is_swarm_worker_request(body_bytes) {
+        "executor"
+    } else {
+        classify_model_role(alias)
+    }
+}
+
 pub fn classify_model_role(alias: &str) -> &'static str {
     let lower = alias.to_ascii_lowercase();
     if lower.contains("worker") || lower.contains("hydrogen") || lower.contains("flash") || lower.contains("lite") {
@@ -145,6 +243,114 @@ pub fn classify_model_role(alias: &str) -> &'static str {
         "planner"
     }
 }
+
+pub(crate) fn is_planner_availability_error(status: u16, body: &[u8]) -> bool {
+    let value = serde_json::from_slice::<Value>(body).ok();
+    let error = value.as_ref().and_then(|v| v.get("error"));
+    let numeric_code = error.and_then(|e| e.get("code")).and_then(|code| {
+        code.as_u64().and_then(|n| u16::try_from(n).ok())
+            .or_else(|| code.as_str().and_then(|s| s.parse::<u16>().ok()))
+    });
+    let message = extract_error_message(body).to_ascii_lowercase();
+    let mut codes = Vec::new();
+    if let Some(error) = error {
+        for key in ["code", "type", "status"] {
+            if let Some(code) = error.get(key).and_then(Value::as_str) {
+                codes.push(code.to_ascii_lowercase());
+            }
+        }
+    }
+    let text = format!("{} {message}", codes.join(" "));
+    let quota = [
+        "insufficient_quota", "quota_exceeded", "insufficient_balance", "insufficient balance",
+        "insufficient funds", "insufficient credits", "credit balance is too low", "out of credits",
+        "quota exceeded", "quota exhausted", "billing_hard_limit_reached", "billing hard limit",
+    ].iter().any(|marker| text.contains(marker));
+    let denied_code = codes.iter().any(|code| matches!(code.as_str(),
+        "unauthenticated" | "invalid_api_key" | "invalid_credentials" | "account_suspended" | "account_disabled"
+        | "content_policy_violation" | "policy_violation" | "safety" | "safety_block" | "blocked" | "access_denied"))
+        || (codes.iter().any(|code| code == "permission_denied") && !quota);
+    if denied_code || ["account suspended", "account disabled", "content policy", "policy violation", "safety refusal", "captcha", "turnstile", "permission denied", "access denied", "invalid api key", "invalid credentials"]
+        .iter().any(|marker| text.contains(marker)) || matches!(status, 401 | 407) || matches!(numeric_code, Some(401 | 407))
+    {
+        return false;
+    }
+    if status == 403 || numeric_code == Some(403) {
+        return quota;
+    }
+    if status == 400 {
+        return is_retryable_cpa_error(status, body)
+            || is_retryable_context_limit_error(status, body)
+            || is_retryable_transient_bad_request(status, body);
+    }
+    if status == 404 {
+        return !message.is_empty() && ["model not found", "unknown model", "model unavailable"].iter().any(|m| message.contains(m));
+    }
+    matches!(status, 402 | 408 | 429) || (500..600).contains(&status)
+}
+
+fn is_policy_block_payload(payload: &Value) -> bool {
+    if payload.get("promptFeedback").and_then(|v| v.get("blockReason")).and_then(Value::as_str)
+        .map(|s| !s.is_empty() && s != "BLOCK_REASON_UNSPECIFIED").unwrap_or(false)
+    {
+        return true;
+    }
+    payload.get("candidates").and_then(Value::as_array).map(|candidates| candidates.iter().any(|candidate| {
+        matches!(candidate.get("finishReason").and_then(Value::as_str), Some("SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "RECITATION" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "MODEL_ARMOR" | "IMAGE_RECITATION"))
+    })).unwrap_or(false)
+}
+
+fn strip_blocked_candidate_content(payload: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(candidates) = payload.get_mut("candidates").and_then(Value::as_array_mut) {
+        for candidate in candidates {
+            if let Some(candidate) = candidate.as_object_mut() {
+                changed |= candidate.remove("content").is_some();
+            }
+        }
+    }
+    changed
+}
+
+fn is_usable_gemini_response(method: &str, body: &[u8]) -> bool {
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else { return false; };
+    if !payload.is_object() { return false; }
+    if method == "countTokens" {
+        return payload.get("totalTokens").and_then(Value::as_u64).is_some();
+    }
+    payload.get("candidates").and_then(Value::as_array).map(|candidates| candidates.iter().any(|candidate| {
+        candidate.get("content").and_then(|c| c.get("parts")).and_then(Value::as_array).map(|parts| parts.iter().any(|part| {
+            part.get("text").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || part.get("functionCall").and_then(|fc| fc.get("name")).and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || ["inlineData", "fileData", "executableCode", "codeExecutionResult"].iter().any(|key| {
+                    part.get(*key).and_then(Value::as_object).map(|obj| !obj.is_empty()).unwrap_or(false)
+                })
+        })).unwrap_or(false)
+    })).unwrap_or(false)
+}
+
+fn structured_error_status(body: &[u8], default_status: u16) -> Option<u16> {
+    let payload: Value = serde_json::from_slice(body).ok()?;
+    let error = payload.get("error").filter(|v| !v.is_null())?;
+    if let Some(code) = error.get("code").and_then(|v| v.as_u64().and_then(|n| u16::try_from(n).ok())
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u16>().ok()))) {
+        if (400..600).contains(&code) { return Some(code); }
+    }
+    let status = error.get("status").or_else(|| error.get("code")).or_else(|| error.get("type"))
+        .and_then(Value::as_str).unwrap_or("").to_ascii_uppercase();
+    Some(match status.as_str() {
+        "RESOURCE_EXHAUSTED" | "RATE_LIMIT_EXCEEDED" => 429,
+        "UNAVAILABLE" | "INTERNAL" | "UNKNOWN" => 503,
+        "DEADLINE_EXCEEDED" => 408,
+        "NOT_FOUND" => 404,
+        "PERMISSION_DENIED" => 403,
+        "UNAUTHENTICATED" => 401,
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" => 400,
+        "INSUFFICIENT_QUOTA" | "QUOTA_EXCEEDED" | "INSUFFICIENT_BALANCE" | "BILLING_HARD_LIMIT_REACHED" => 403,
+        _ => default_status,
+    })
+}
+
 
 pub fn is_retryable_cpa_error(status: u16, body: &[u8]) -> bool {
     if status != 400 || body.is_empty() {
@@ -1521,6 +1727,10 @@ impl RelayHandle {
 }
 
 pub fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
+    start_relay_with_failover(cfg, Arc::new(PlannerFailover::default()))
+}
+
+pub(crate) fn start_relay_with_failover(cfg: RelayConfig, planner_failover: Arc<PlannerFailover>) -> Result<RelayHandle, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Relay bind failed: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1535,7 +1745,8 @@ pub fn start_relay(cfg: RelayConfig) -> Result<RelayHandle, String> {
             if let Ok(s) = stream {
                 let c = Arc::clone(&cfg);
                 let st = Arc::clone(&stop_srv);
-                thread::spawn(move || handle_client(s, &c, &st));
+                let pf = Arc::clone(&planner_failover);
+                thread::spawn(move || handle_client(s, &c, &st, &pf));
             }
         }
     });
@@ -1642,7 +1853,12 @@ fn client_disconnected(stream: &TcpStream) -> bool {
     disc
 }
 
-fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
+fn handle_client(
+    mut stream: TcpStream,
+    cfg: &RelayConfig,
+    stop: &AtomicBool,
+    planner_failover: &Arc<crate::planner_failover::PlannerFailover>,
+) {
     let Some((http_method, raw_path, headers, raw_body)) = read_http_request(&mut stream) else {
         return;
     };
@@ -1666,42 +1882,40 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     let alias = caps[1].to_string();
     let method = caps[2].to_string();
     let is_search = is_web_search_request(&raw_body);
-    let mut role = classify_model_role(&alias);
-    let mut model = if is_search {
-        if let Some(ref sm) = cfg.search_model {
-            role = "search";
-            sm.clone()
-        } else {
-            let mut m = if role == "executor" { cfg.executor.clone() } else { cfg.planner.clone() };
-            let base_m = re_effort_suffix().replace(&m, "").into_owned();
-            if let Some(ref eff) = cfg.effort {
-                m = format!("{base_m}({eff})");
-            } else {
-                m = format!("{base_m}(low)");
-            }
-            m
-        }
+    let supervision_role = classify_model_role(&alias);
+    let mut role = classify_request_role(&alias, &raw_body);
+    let mut model = if is_search && cfg.search_model.is_some() {
+        role = "search";
+        cfg.search_model.clone().unwrap()
     } else {
-        let mut m = if role == "executor" { cfg.executor.clone() } else { cfg.planner.clone() };
-        if let Some(ref eff) = cfg.effort {
-            let base_m = re_effort_suffix().replace(&m, "").into_owned();
-            m = format!("{base_m}({eff})");
-        }
-        m
+        configured_model(if role == "executor" { &cfg.executor } else { &cfg.planner }, cfg.effort.as_deref(), is_search)
     };
+    let failover_eligible = role == "planner" && method != "countTokens"
+        && re_effort_suffix().replace(&cfg.planner, "") != re_effort_suffix().replace(&cfg.executor, "");
+    let mut planner_lease = None;
+    if failover_eligible {
+        match PlannerFailover::acquire(planner_failover, Instant::now()) {
+            PlannerRoute::Planner(lease) => planner_lease = Some(lease),
+            PlannerRoute::Executor => {
+                model = configured_model(&cfg.executor, cfg.effort.as_deref(), is_search);
+                if cfg.debug { eprintln!("[agy-cpa] planner circuit open/probing -> executor: {model}"); }
+            }
+        }
+    }
 
     let mut current_body = sanitize_gemini_request_body(&raw_body, &model);
     let goal_active = cfg.endless_goal && has_goal_request(&current_body);
     let mut planner_plan_mode = false;
     let mut planner_hard_cap_active = false;
     let mut planner_endless_active = false;
+    let mut planner_effort_cap = None;
     let exit_gate_active: bool;
     let pre_gate_reason: Option<String>;
 
     if is_search && cfg.search_model.is_some() {
         exit_gate_active = false;
         pre_gate_reason = None;
-    } else if cfg.supervise && role == "executor" && method == "streamGenerateContent" {
+    } else if cfg.supervise && supervision_role == "executor" && method == "streamGenerateContent" {
         let sup = analyze_executor_supervision(&current_body, cfg.review_steps, goal_active);
         current_body = sup.body;
         exit_gate_active = sup.eligible && (!sup.circuit_open || goal_active) && (sup.pre_gate_reason.is_some() || !sup.waiting_for_background);
@@ -1709,17 +1923,19 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     } else {
         exit_gate_active = false;
         pre_gate_reason = None;
-        if cfg.supervise && role == "planner" && method == "streamGenerateContent" {
+        if cfg.supervise && supervision_role == "planner" && method == "streamGenerateContent" {
             let psup = analyze_planner_supervision(&current_body, cfg.plan_steps, cfg.max_plan_steps, goal_active);
             current_body = psup.body;
             planner_plan_mode = psup.eligible;
             planner_hard_cap_active = psup.hard_cap_active;
             planner_endless_active = goal_active && psup.eligible && !psup.waiting_for_background;
             if planner_hard_cap_active || current_body.len() >= LARGE_PAYLOAD_EXTREME_BYTES {
+                planner_effort_cap = Some("medium");
                 model = cap_model_effort(&model, "medium");
             } else if current_body.len() >= LARGE_PAYLOAD_HIGH_BYTES
                 || (cfg.plan_steps > 0 && psup.planner_invocations >= cfg.plan_steps)
             {
+                planner_effort_cap = Some("high");
                 model = cap_model_effort(&model, "high");
             }
         }
@@ -1740,13 +1956,6 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
     } else {
         format!("?{}", filtered_query.join("&"))
     };
-    let mut target_url = format!(
-        "{}/v1beta/models/{}:{}{}",
-        cfg.upstream_base.trim_end_matches('/'),
-        percent_encode_model(&model),
-        method,
-        query_suffix
-    );
     let req_ct = headers
         .iter()
         .find(|(k, _)| k == "content-type")
@@ -1754,7 +1963,11 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
         .unwrap_or("application/json");
 
     if cfg.debug {
-        eprintln!("[agy-cpa] {} -> {}: {}", url_decode_simple(&alias), role, model);
+        if role == "executor" && is_swarm_worker_request(&raw_body) {
+            eprintln!("[agy-cpa] {} -> executor (swarm worker): {}", url_decode_simple(&alias), model);
+        } else {
+            eprintln!("[agy-cpa] {} -> {}: {}", url_decode_simple(&alias), role, model);
+        }
     }
 
     let agent = ureq::AgentBuilder::new()
@@ -1762,108 +1975,176 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
         .timeout_read(Duration::from_secs(300))
         .build();
 
-    let mut chat_retries = 0usize;
-    let mut context_retries = 0usize;
-    let mut bad_request_retries = 0usize;
-    let mut stream_retries = 0usize;
-
-    for _attempt in 0..RELAY_MAX_ATTEMPTS {
-        if stop.load(Ordering::SeqCst) || client_disconnected(&stream) {
-            break;
+    let supervision = SseStreamCtx {
+        status: 200, content_type: "text/event-stream", exit_gate_active,
+        pre_gate_reason: pre_gate_reason.as_deref(), planner_plan_mode,
+        planner_hard_cap_active, planner_endless_active, recovery_fc: recovery_fc.as_ref(),
+    };
+    for _stage in 0..2 {
+        let target_url = format!("{}/v1beta/models/{}:{}{}", cfg.upstream_base.trim_end_matches('/'), percent_encode_model(&model), method, query_suffix);
+        let outcome = run_backend_stage(&mut stream, cfg, stop, &agent, req_ct, target_url, &method, &mut current_body, supervision);
+        if stop.load(Ordering::SeqCst) || client_disconnected(&stream) { break; }
+        match outcome {
+            BackendOutcome::Success => {
+                if let Some(lease) = planner_lease.take() { lease.success(); }
+                break;
+            }
+            BackendOutcome::Cancelled => break,
+            BackendOutcome::Failure(failure) => {
+                let can_fallback = planner_lease.is_some() && failure.availability && !failure.committed;
+                if failure.availability {
+                    if let Some(lease) = planner_lease.take() { lease.failure(Instant::now()); }
+                }
+                if can_fallback {
+                    model = configured_model(&cfg.executor, cfg.effort.as_deref(), is_search);
+                    if let Some(cap) = planner_effort_cap { model = cap_model_effort(&model, cap); }
+                    current_body = sanitize_gemini_request_body(&current_body, &model);
+                    if cfg.debug { eprintln!("[agy-cpa] planner unavailable -> executor fallback: {model}"); }
+                    continue;
+                }
+                if !failure.committed {
+                    send_simple_response(&mut stream, failure.status, &failure.content_type, &failure.body);
+                }
+                break;
+            }
         }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn configured_model(model: &str, effort: Option<&str>, search: bool) -> String {
+    if let Some(effort) = effort.or(if search { Some("low") } else { None }) {
+        format!("{}({effort})", re_effort_suffix().replace(model, ""))
+    } else {
+        model.to_string()
+    }
+}
+
+struct UpstreamFailure {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+    availability: bool,
+    committed: bool,
+}
+
+impl UpstreamFailure {
+    fn io(message: &str, committed: bool) -> Self {
+        Self { status: 502, content_type: "text/plain".to_string(), body: message.as_bytes().to_vec(), availability: true, committed }
+    }
+}
+
+enum BackendOutcome { Success, Failure(UpstreamFailure), Cancelled }
+
+#[derive(Default)]
+struct CategoryRetries {
+    chat: usize,
+    context: usize,
+    bad_request: usize,
+}
+
+impl CategoryRetries {
+    fn retry(&mut self, status: u16, error_body: &[u8], current_body: &mut Vec<u8>, attempt: usize, debug: bool) -> bool {
+        if status != 400 || attempt + 1 >= RELAY_MAX_ATTEMPTS || !is_planner_availability_error(status, error_body) {
+            return false;
+        }
+        if self.chat < MAX_CHAT_RETRIES && is_retryable_cpa_error(status, error_body) {
+            self.chat += 1;
+            if debug { eprintln!("[agy-cpa] retrying upstream Chat-Completions-only 400 ({}/{MAX_CHAT_RETRIES})", self.chat); }
+            thread::sleep(Duration::from_millis(200));
+            return true;
+        }
+        if self.context < MAX_CONTEXT_RETRIES && is_retryable_context_limit_error(status, error_body) {
+            if let Some(shrunk) = shrink_gemini_request_body(current_body) {
+                self.context += 1;
+                *current_body = shrunk;
+                if debug { eprintln!("[agy-cpa] retrying after context-limit 400 (pass {}/{MAX_CONTEXT_RETRIES}, bytes={})", self.context, current_body.len()); }
+                thread::sleep(Duration::from_millis(100));
+                return true;
+            }
+        }
+        if self.bad_request < MAX_BAD_REQUEST_RETRIES && is_retryable_transient_bad_request(status, error_body) {
+            self.bad_request += 1;
+            if debug { eprintln!("[agy-cpa] retrying transient upstream 400 Bad Request ({}/{MAX_BAD_REQUEST_RETRIES})", self.bad_request); }
+            let delay = (TRANSIENT_400_BACKOFF_STEP * self.bad_request as f64).min(TRANSIENT_400_BACKOFF_MAX);
+            thread::sleep(Duration::from_secs_f64(delay));
+            return true;
+        }
+        false
+    }
+}
+
+fn run_backend_stage(
+    stream: &mut TcpStream, cfg: &RelayConfig, stop: &AtomicBool,
+    agent: &ureq::Agent, req_ct: &str, mut target_url: String, method: &str,
+    current_body: &mut Vec<u8>, supervision: SseStreamCtx<'_>,
+) -> BackendOutcome {
+    let SseStreamCtx { exit_gate_active, pre_gate_reason, planner_plan_mode, planner_hard_cap_active, planner_endless_active, recovery_fc, .. } = supervision;
+    let mut category_retries = CategoryRetries::default();
+    let mut stream_retries = 0usize;
+    for attempt in 0..RELAY_MAX_ATTEMPTS {
+        if stop.load(Ordering::SeqCst) || client_disconnected(stream) { return BackendOutcome::Cancelled; }
         let mut req = agent.post(&target_url).set("Content-Type", req_ct);
         if !cfg.key.is_empty() {
-            req = req
-                .set("x-goog-api-key", &cfg.key)
-                .set("Authorization", &format!("Bearer {}", cfg.key));
+            req = req.set("x-goog-api-key", &cfg.key).set("Authorization", &format!("Bearer {}", cfg.key));
         }
-
-        let resp = match req.send_bytes(&current_body) {
+        let resp = match req.send_bytes(current_body) {
             Ok(r) => r,
             Err(ureq::Error::Status(status, r)) => {
                 let err_ct = r.header("Content-Type").unwrap_or("application/json").to_string();
                 let mut err_body = Vec::new();
                 let _ = r.into_reader().read_to_end(&mut err_body);
-                if status == 400 && !client_disconnected(&stream) {
-                    if chat_retries < MAX_CHAT_RETRIES && is_retryable_cpa_error(status, &err_body) {
-                        chat_retries += 1;
-                        if cfg.debug {
-                            eprintln!("[agy-cpa] retrying upstream Chat-Completions-only 400 ({chat_retries}/{MAX_CHAT_RETRIES})");
-                        }
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    }
-                    if context_retries < MAX_CONTEXT_RETRIES && is_retryable_context_limit_error(status, &err_body) {
-                        if let Some(shrunk) = shrink_gemini_request_body(&current_body) {
-                            context_retries += 1;
-                            current_body = shrunk;
-                            if cfg.debug {
-                                eprintln!("[agy-cpa] retrying after context-limit 400 (pass {context_retries}/{MAX_CONTEXT_RETRIES}, bytes={})", current_body.len());
-                            }
-                            thread::sleep(Duration::from_millis(100));
-                            continue;
-                        }
-                    }
-                    if bad_request_retries < MAX_BAD_REQUEST_RETRIES && is_retryable_transient_bad_request(status, &err_body) {
-                        bad_request_retries += 1;
-                        if cfg.debug {
-                            eprintln!("[agy-cpa] retrying transient upstream 400 Bad Request ({bad_request_retries}/{MAX_BAD_REQUEST_RETRIES})");
-                        }
-                        let delay = (TRANSIENT_400_BACKOFF_STEP * bad_request_retries as f64).min(TRANSIENT_400_BACKOFF_MAX);
-                        thread::sleep(Duration::from_secs_f64(delay));
-                        continue;
-                    }
-                }
-                send_simple_response(&mut stream, status, &err_ct, &err_body);
-                break;
+                if stop.load(Ordering::SeqCst) || client_disconnected(stream) { return BackendOutcome::Cancelled; }
+                let availability = is_planner_availability_error(status, &err_body);
+                let error_status = structured_error_status(&err_body, status).unwrap_or(status);
+                if availability && category_retries.retry(error_status, &err_body, current_body, attempt, cfg.debug) { continue; }
+                return BackendOutcome::Failure(UpstreamFailure { status, content_type: err_ct, body: err_body, availability, committed: false });
             }
-            Err(_) => {
-                if !client_disconnected(&stream) {
-                    send_simple_response(&mut stream, 502, "text/plain", b"CPA API connection failed");
-                }
-                break;
+            Err(ureq::Error::Transport(error)) => {
+                let mut failure = UpstreamFailure::io("CPA API connection failed", false);
+                failure.availability = matches!(error.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns | ureq::ErrorKind::Io);
+                return BackendOutcome::Failure(failure);
             }
         };
-
         let status = resp.status();
         let content_type = resp.header("Content-Type").unwrap_or("application/json").to_string();
         if !content_type.to_ascii_lowercase().contains("text/event-stream") {
             let mut body = Vec::new();
-            let _ = resp.into_reader().read_to_end(&mut body);
-            send_simple_response(&mut stream, status, &content_type, &body);
-            break;
+            if resp.into_reader().read_to_end(&mut body).is_err() {
+                return BackendOutcome::Failure(UpstreamFailure::io("CPA API response interrupted", false));
+            }
+            if let Ok(mut payload) = serde_json::from_slice::<Value>(&body) {
+                if is_policy_block_payload(&payload) {
+                    if strip_blocked_candidate_content(&mut payload) { body = serde_json::to_vec(&payload).unwrap_or_default(); }
+                    return BackendOutcome::Failure(UpstreamFailure { status, content_type, body, availability: false, committed: false });
+                }
+            }
+            if let Some(error_status) = structured_error_status(&body, 400) {
+                let availability = is_planner_availability_error(error_status, &body);
+                if availability && category_retries.retry(error_status, &body, current_body, attempt, cfg.debug) { continue; }
+                return BackendOutcome::Failure(UpstreamFailure { status, content_type, body, availability, committed: false });
+            }
+            let empty = body.iter().all(u8::is_ascii_whitespace);
+            if empty || (content_type.to_ascii_lowercase().contains("json") && !is_usable_gemini_response(method, &body)) {
+                return BackendOutcome::Failure(UpstreamFailure::io("CPA API returned an unusable response", false));
+            }
+            if stop.load(Ordering::SeqCst) || client_disconnected(stream) { return BackendOutcome::Cancelled; }
+            send_simple_response(stream, status, &content_type, &body);
+            return BackendOutcome::Success;
         }
-
         let mut reader = resp.into_reader();
         let mut sse_buf: Vec<u8> = Vec::new();
         let mut read_buf = [0u8; 65536];
         let mut state = SseStreamState {
-            buffered_events: Vec::new(),
-            accumulated_text: String::new(),
-            accumulated_thought: String::new(),
-            committed: false,
-            saw_tool_call: false,
-            called_enter_plan_mode: false,
-            called_allowed_planner_tool: false,
-            rogue_tools: Vec::new(),
-            rogue_planner_calls: Vec::new(),
-            broken_tool_call: false,
-            abort_and_retry: false,
-            saw_finish_reason: false,
-            recovery_emitted: false,
+            buffered_events: Vec::new(), accumulated_text: String::new(), accumulated_thought: String::new(),
+            committed: false, saw_tool_call: false, called_enter_plan_mode: false,
+            called_allowed_planner_tool: false, rogue_tools: Vec::new(), rogue_planner_calls: Vec::new(),
+            broken_tool_call: false, abort_and_retry: false, saw_finish_reason: false, recovery_emitted: false,
+            terminal_error: None, policy_block: false, client_write_failed: false,
         };
-        let ctx = SseStreamCtx {
-            status,
-            content_type: &content_type,
-            exit_gate_active,
-            pre_gate_reason: pre_gate_reason.as_deref(),
-            planner_plan_mode,
-            planner_hard_cap_active,
-            planner_endless_active,
-            recovery_fc: recovery_fc.as_ref(),
-        };
-
-        while !stop.load(Ordering::SeqCst) && !client_disconnected(&stream) {
+        let ctx = SseStreamCtx { status, content_type: &content_type, ..supervision };
+        let mut read_failed = false;
+        'read_stream: while !stop.load(Ordering::SeqCst) && !client_disconnected(stream) {
             match reader.read(&mut read_buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -1878,56 +2159,46 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
                             (Some(a), Some(b)) => if b < a { b + 4 } else { a + 2 },
                         };
                         let ev: Vec<u8> = sse_buf.drain(..split_at).collect();
-                        if !state.process_event(&mut stream, &ctx, ev) {
-                            break;
-                        }
-                    }
-                    if state.abort_and_retry {
-                        break;
+                        if !state.process_event(stream, &ctx, ev) { break 'read_stream; }
                     }
                 }
-                Err(_) => break,
+                Err(_) => { read_failed = true; break; }
             }
         }
-
-        if stop.load(Ordering::SeqCst) || client_disconnected(&stream) {
-            break;
-        }
-        if !state.abort_and_retry && !sse_buf.is_empty() {
+        if stop.load(Ordering::SeqCst) || state.client_write_failed || client_disconnected(stream) { return BackendOutcome::Cancelled; }
+        if !state.abort_and_retry && state.terminal_error.is_none() && !state.policy_block && !sse_buf.is_empty() {
             let rem = std::mem::take(&mut sse_buf);
-            let _ = state.process_event(&mut stream, &ctx, rem);
+            let _ = state.process_event(stream, &ctx, rem);
+        }
+        if state.client_write_failed { return BackendOutcome::Cancelled; }
+        if let Some((failure, error_status, error_json)) = state.terminal_error.take() {
+            if !failure.committed && failure.availability && category_retries.retry(error_status, &error_json, current_body, attempt, cfg.debug) { continue; }
+            return BackendOutcome::Failure(failure);
+        }
+        if state.policy_block {
+            let body = state.buffered_events.into_iter().flat_map(|(raw, _)| raw).collect();
+            return BackendOutcome::Failure(UpstreamFailure { status, content_type, body, availability: false, committed: state.committed });
+        }
+        if read_failed || !state.saw_finish_reason {
+            if state.committed { return BackendOutcome::Failure(UpstreamFailure::io("CPA API stream interrupted", true)); }
+            state.abort_and_retry = true;
         }
         if !state.committed && !state.abort_and_retry {
-            if state.broken_tool_call {
-                state.abort_and_retry = true;
-            } else if !state.saw_tool_call {
+            state.abort_and_retry = state.broken_tool_call || (!state.saw_tool_call && {
                 let cleaned_full = strip_degenerate_markup(&state.accumulated_text);
-                if cleaned_full.trim().is_empty() || is_degenerate_markup_spam(&state.accumulated_text) {
-                    state.abort_and_retry = true;
-                }
-            }
+                cleaned_full.trim().is_empty() || is_degenerate_markup_spam(&state.accumulated_text)
+            });
         }
-
         if state.abort_and_retry {
-            if stream_retries < MAX_DEGENERATE_STREAM_RETRIES {
+            if !state.committed && stream_retries < MAX_DEGENERATE_STREAM_RETRIES && attempt + 1 < RELAY_MAX_ATTEMPTS {
                 stream_retries += 1;
-                if stream_retries >= 2 {
-                    target_url = step_down_effort_path(&target_url);
-                }
+                if stream_retries >= 2 { target_url = step_down_effort_path(&target_url); }
                 let delay = (DEGENERATE_STREAM_BACKOFF_STEP * stream_retries as f64).min(TRANSIENT_400_BACKOFF_MAX);
                 thread::sleep(Duration::from_secs_f64(delay));
                 continue;
             }
-            if send_stream_headers(&mut stream, status, &content_type).is_ok() {
-                let payload_bytes = scrub_buffered_sse_events(&mut state.buffered_events, false);
-                if !payload_bytes.is_empty() {
-                    let _ = stream.write_all(&payload_bytes);
-                    let _ = stream.flush();
-                }
-            }
-            break;
+            return BackendOutcome::Failure(UpstreamFailure::io("CPA API stream failed after retries", state.committed));
         }
-
         if state.committed && !state.saw_tool_call && !state.recovery_emitted {
             if planner_endless_active {
                 let cleaned_t = strip_degenerate_markup(&state.accumulated_text);
@@ -1945,14 +2216,12 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
                         "finishReason": "STOP"
                     }]
                 });
-                let _ = stream.write_all(&encode_sse_json(&rec_obj));
-                let _ = stream.flush();
+                if stream.write_all(&encode_sse_json(&rec_obj)).and_then(|_| stream.flush()).is_err() { return BackendOutcome::Cancelled; }
             } else if strip_degenerate_markup(&state.accumulated_text).trim().is_empty() && recovery_fc.is_some() {
                 let rec_obj = json!({
                     "candidates": [{ "content": { "role": "model", "parts": [{ "functionCall": recovery_fc.unwrap() }] }, "finishReason": "STOP" }]
                 });
-                let _ = stream.write_all(&encode_sse_json(&rec_obj));
-                let _ = stream.flush();
+                if stream.write_all(&encode_sse_json(&rec_obj)).and_then(|_| stream.flush()).is_err() { return BackendOutcome::Cancelled; }
             }
         }
 
@@ -1969,16 +2238,17 @@ fn handle_client(mut stream: TcpStream, cfg: &RelayConfig, stop: &AtomicBool) {
             } else {
                 scrub_buffered_sse_events(&mut state.buffered_events, planner_plan_mode)
             };
-            if send_stream_headers(&mut stream, status, &content_type).is_ok() && !payload_bytes.is_empty() {
-                let _ = stream.write_all(&payload_bytes);
-                let _ = stream.flush();
+            if send_stream_headers(stream, status, &content_type).is_err() { return BackendOutcome::Cancelled; }
+            if !payload_bytes.is_empty() {
+                if stream.write_all(&payload_bytes).and_then(|_| stream.flush()).is_err() { return BackendOutcome::Cancelled; }
             }
         }
-        break;
+        return BackendOutcome::Success;
     }
-
-    let _ = stream.shutdown(Shutdown::Both);
+    BackendOutcome::Failure(UpstreamFailure::io("CPA API retry limit reached", false))
 }
+
+#[derive(Clone, Copy)]
 
 struct SseStreamCtx<'a> {
     status: u16,
@@ -2005,11 +2275,41 @@ struct SseStreamState {
     abort_and_retry: bool,
     saw_finish_reason: bool,
     recovery_emitted: bool,
+    terminal_error: Option<(UpstreamFailure, u16, Vec<u8>)>,
+    policy_block: bool,
+    client_write_failed: bool,
 }
 
 impl SseStreamState {
     fn process_event(&mut self, stream: &mut TcpStream, ctx: &SseStreamCtx<'_>, raw_ev: Vec<u8>) -> bool {
         let mut data_opt = parse_sse_data_json(&raw_ev);
+        if let Some(obj) = data_opt.as_mut() {
+            if is_policy_block_payload(obj) {
+                self.policy_block = true;
+                let raw_ev = if strip_blocked_candidate_content(obj) { encode_sse_json(obj) } else { raw_ev };
+                self.buffered_events.clear();
+                if self.committed {
+                    if stream.write_all(&raw_ev).and_then(|_| stream.flush()).is_err() { self.client_write_failed = true; }
+                } else {
+                    self.buffered_events.push((raw_ev, None));
+                }
+                return false;
+            }
+            let json = serde_json::to_vec(obj).unwrap_or_default();
+            if let Some(error_status) = structured_error_status(&json, 400) {
+                let availability = is_planner_availability_error(error_status, &json);
+                if self.committed && stream.write_all(&raw_ev).and_then(|_| stream.flush()).is_err() {
+                    self.client_write_failed = true;
+                }
+                self.terminal_error = Some((UpstreamFailure {
+                    status: ctx.status, content_type: ctx.content_type.to_string(), body: raw_ev,
+                    availability, committed: self.committed,
+                }, error_status, json));
+                return false;
+            }
+        } else if std::str::from_utf8(&raw_ev).unwrap_or("").lines().any(|line| line.trim() == "data: [DONE]") {
+            self.saw_finish_reason = true;
+        }
         let mut event_has_finish = false;
         let mut stripped_broken = false;
 
@@ -2083,17 +2383,18 @@ impl SseStreamState {
                     && !is_degenerate_markup_spam(&self.accumulated_thought));
 
             if commit_now {
+                self.committed = true;
                 if send_stream_headers(stream, ctx.status, ctx.content_type).is_err() {
+                    self.client_write_failed = true;
                     return false;
                 }
                 let payload_bytes = scrub_buffered_sse_events(&mut self.buffered_events, ctx.planner_plan_mode);
-                if !payload_bytes.is_empty() {
-                    let _ = stream.write_all(&payload_bytes);
-                    let _ = stream.flush();
+                if !payload_bytes.is_empty() && stream.write_all(&payload_bytes).and_then(|_| stream.flush()).is_err() {
+                    self.client_write_failed = true;
+                    return false;
                 }
                 self.buffered_events.clear();
                 self.buffered_events.shrink_to_fit();
-                self.committed = true;
             }
         } else {
             let mut obj_changed = stripped_broken;
@@ -2156,14 +2457,36 @@ impl SseStreamState {
                     }
                 }
                 if obj_changed {
-                    let _ = stream.write_all(&encode_sse_json(data_obj));
-                    let _ = stream.flush();
+                    if stream.write_all(&encode_sse_json(data_obj)).and_then(|_| stream.flush()).is_err() {
+                        self.client_write_failed = true;
+                        return false;
+                    }
                     return true;
                 }
             }
-            let _ = stream.write_all(&raw_ev);
-            let _ = stream.flush();
+            if stream.write_all(&raw_ev).and_then(|_| stream.flush()).is_err() {
+                self.client_write_failed = true;
+                return false;
+            }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod failover_response_tests {
+    use super::*;
+
+    #[test]
+    fn planner_failover_review_validates_generation_json_without_breaking_token_counts() {
+        for body in [b"".as_slice(), b"  \r\n", b"invalid-json", b"null", b"{}", br#"{"candidates":[]}"#, br#"{"candidates":[{"content":{"parts":[]}}]}"#] {
+            assert!(!is_usable_gemini_response("generateContent", body));
+        }
+        assert!(is_usable_gemini_response("countTokens", br#"{"totalTokens":0}"#));
+        assert!(!is_usable_gemini_response("countTokens", br#"{"totalTokens":-1}"#));
+        for part in [json!({"text":"valid answer"}), json!({"thought":true,"text":"valid thought"}), json!({"functionCall":{"name":"read_file","args":{"Path":"fixture"}}}), json!({"inlineData":{"mimeType":"image/png","data":"fixture"}})] {
+            let response = serde_json::to_vec(&json!({"candidates":[{"content":{"parts":[part]}}]})).unwrap();
+            assert!(is_usable_gemini_response("generateContent", &response));
+        }
     }
 }
